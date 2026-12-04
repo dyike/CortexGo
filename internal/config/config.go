@@ -37,6 +37,7 @@ type Config struct {
 	ColorScheme    string `json:"color_scheme"`    // "cn" (红涨绿跌) | "us" (绿涨红跌)
 	RefreshSeconds int    `json:"refresh_seconds"` // Quote polling interval during market hours
 	NotifyEnabled  bool   `json:"notify_enabled"`  // Native desktop notifications
+	PrivacyMode    bool   `json:"privacy_mode"`    // Mask sensitive holdings, cost, shares & PnL by default
 	DataDir        string `json:"data_dir"`        // SQLite & cache directory
 
 	// Webhook bot notifications (Feishu / DingTalk)
@@ -60,6 +61,7 @@ func Default() Config {
 		ColorScheme:     "cn",
 		RefreshSeconds:  5,
 		NotifyEnabled:   true,
+		PrivacyMode:     true,
 		DataDir:         dataDir,
 	}
 }

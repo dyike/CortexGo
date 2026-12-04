@@ -116,8 +116,11 @@ func (s *Service) KLine(ctx context.Context, symbol string, period Period, adjus
 			bars, err = FetchEastMoneyKLine(ctx, s.client, canon, period, adjust, count)
 		}
 	default:
-		// Minute periods use EastMoney
-		bars, err = FetchEastMoneyKLine(ctx, s.client, canon, period, adjust, count)
+		// Minute periods: try Tencent mkline first for A-shares (fast & unthrottled), fallback to EastMoney
+		bars, err = FetchTencentMinuteKLine(ctx, s.client, canon, period, count)
+		if err != nil || len(bars) == 0 {
+			bars, err = FetchEastMoneyKLine(ctx, s.client, canon, period, adjust, count)
+		}
 	}
 	if err != nil {
 		return nil, err

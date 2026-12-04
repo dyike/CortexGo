@@ -132,8 +132,8 @@ func (s *Service) RunMultiAgentDebate(ctx context.Context, sessionID, modelID, s
 	emitHeader("1. 市场与技术分析")
 	marketReport, err := runStage(
 		0,
-		"你是资深市场与技术分析师。必须先调用工具获取目标标的的实时行情、日K线与技术指标、大盘指数，然后输出客观简洁的事实摘要（趋势结构、量价、均线、MACD/KDJ/RSI 与关键支撑阻力位）。控制在 400 字以内。",
-		fmt.Sprintf("请调用工具采集 %s (%s) 的最新实时行情、日K线技术指标及大盘背景，并输出结构化技术面报告。", canon, display),
+		"你是资深市场与技术分析师。必须先调用工具获取目标标的的实时行情、日K线与技术指标、基本面排雷体检(get_fundamental_check)以及大盘情绪温度计(get_market_breadth)，然后输出客观简洁的事实摘要（基本面排雷结论、大盘温度、趋势结构、量价、均线、MACD/KDJ/RSI 与关键支撑阻力位）。控制在 450 字以内。",
+		fmt.Sprintf("请调用工具采集 %s (%s) 的最新实时行情、日K线技术指标、基本面排雷体检及大盘情绪温度，并输出结构化事实报告。", canon, display),
 		true,
 	)
 	if err != nil {
@@ -196,9 +196,9 @@ func (s *Service) RunMultiAgentDebate(ctx context.Context, sessionID, modelID, s
 	emitHeader("5. 风控评审最终裁决 (Risk Judge)")
 	riskReport, err := runStage(
 		4,
-		"你是首席风控评审官。审视交易策略是否充分对冲空头风险，给出最终评级（强烈关注 / 逢低关注 / 观望等待 / 规避风险）、建议仓位上限、核心失效条件，并附简短风险提示。控制在 300 字以内。",
-		fmt.Sprintf("标的：%s\n\n【交易策略】\n%s\n\n【空头风险】\n%s\n\n请给出风控最终裁决：", display, traderReport, bearReport),
-		false,
+		"你是首席风控评审官。请先调用 get_portfolio_status 查看用户当前模拟盘仓位与历史胜率归因，若有明确入场价与止损价可调用 calc_position_size 计算合理股数。结合空头风险与大盘温度给出最终评级（强烈关注 / 逢低关注 / 观望等待 / 规避风险）、具体建议股数/仓位上限、核心失效条件与纪律提示。控制在 350 字以内。",
+		fmt.Sprintf("标的：%s\n\n【交易策略】\n%s\n\n【空头风险】\n%s\n\n请先查询账户风控与归因状态，再给出最终裁决：", display, traderReport, bearReport),
+		true,
 	)
 	if err != nil {
 		if cb.OnError != nil {

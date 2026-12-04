@@ -126,7 +126,7 @@ func FetchTencentQuotes(ctx context.Context, client *http.Client, symbols []stri
 // FetchTencentIntraday fetches minute-by-minute intraday points for A/HK/US symbols.
 func FetchTencentIntraday(ctx context.Context, client *http.Client, canonical string) ([]IntradayPoint, float64, error) {
 	tc := ToTencentCode(canonical)
-	reqURL := "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=" + tc
+	reqURL := "https://ifzq.gtimg.cn/appstock/app/minute/query?code=" + tc
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, 0, err
@@ -203,6 +203,93 @@ func FetchTencentIntraday(ctx context.Context, client *http.Client, canonical st
 	return points, prevClose, nil
 }
 
+// FetchTencentMinuteKLine fetches 5m/15m/60m K-line bars for A-shares from Tencent mkline.
+func FetchTencentMinuteKLine(ctx context.Context, client *http.Client, canonical string, period Period, count int) ([]KLineBar, error) {
+	lower := strings.ToLower(canonical)
+	if !strings.HasPrefix(lower, "sh") && !strings.HasPrefix(lower, "sz") && !strings.HasPrefix(lower, "bj") {
+		return nil, fmt.Errorf("tencent minute kline only supports A-shares: %s", canonical)
+	}
+	if count <= 0 {
+		count = 240
+	}
+	pStr := "m5"
+	switch period {
+	case Period5m:
+		pStr = "m5"
+	case Period15m:
+		pStr = "m15"
+	case Period60m:
+		pStr = "m60"
+	default:
+		return nil, fmt.Errorf("unsupported minute period: %s", period)
+	}
+	tc := ToTencentCode(canonical)
+	reqURL := fmt.Sprintf("https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=%s,%s,,%d", tc, pStr, count)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var raw struct {
+		Data map[string]map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	stockMap, ok := raw.Data[tc]
+	if !ok {
+		for _, v := range raw.Data {
+			stockMap = v
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("no minute kline data for %s", canonical)
+	}
+	msg, exists := stockMap[pStr]
+	if !exists {
+		return nil, fmt.Errorf("empty minute kline for %s", canonical)
+	}
+	var rows [][]any
+	if err := json.Unmarshal(msg, &rows); err != nil || len(rows) == 0 {
+		return nil, fmt.Errorf("parse minute kline failed for %s", canonical)
+	}
+
+	bars := make([]KLineBar, 0, len(rows))
+	var prevClose float64
+	for _, r := range rows {
+		if len(r) < 6 {
+			continue
+		}
+		ts := anyToString(r[0])
+		if len(ts) == 12 {
+			ts = ts[0:4] + "-" + ts[4:6] + "-" + ts[6:8] + " " + ts[8:10] + ":" + ts[10:12]
+		}
+		bar := KLineBar{
+			Time:   ts,
+			Open:   anyToFloat(r[1]),
+			Close:  anyToFloat(r[2]),
+			High:   anyToFloat(r[3]),
+			Low:    anyToFloat(r[4]),
+			Volume: anyToFloat(r[5]),
+		}
+		if prevClose > 0 {
+			bar.ChangePct = (bar.Close - prevClose) / prevClose * 100
+		}
+		prevClose = bar.Close
+		bars = append(bars, bar)
+	}
+	return bars, nil
+}
+
 // FetchTencentKLine fetches daily/weekly/monthly K-line bars from Tencent ifzq.
 func FetchTencentKLine(ctx context.Context, client *http.Client, canonical string, period Period, adjust Adjust, count int) ([]KLineBar, error) {
 	if count <= 0 {
@@ -224,8 +311,46 @@ func FetchTencentKLine(ctx context.Context, client *http.Client, canonical strin
 		adj = ""
 	}
 	tc := ToTencentCode(canonical)
+	lower := strings.ToLower(canonical)
+	endpoint := "https://ifzq.gtimg.cn/appstock/app/fqkline/get?param="
+	candidates := []string{tc}
+	if strings.HasPrefix(lower, "us") {
+		endpoint = "https://ifzq.gtimg.cn/appstock/app/usfqkline/get?param="
+		if !strings.Contains(tc, ".") {
+			// US tickers on Tencent usfqkline require exchange suffix (.OQ NASDAQ, .N NYSE, .A AMEX)
+			candidates = []string{tc + ".OQ", tc + ".N", tc + ".A", tc}
+		}
+	} else if strings.HasPrefix(lower, "hk") {
+		endpoint = "https://ifzq.gtimg.cn/appstock/app/hkfqkline/get?param="
+	}
+
+	var lastErr error
+	var bestBars []KLineBar
+	for _, code := range candidates {
+		bars, err := fetchTencentKLineOnce(ctx, client, endpoint, code, pStr, adj, count)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(bars) > len(bestBars) {
+			bestBars = bars
+		}
+		if len(bars) >= 5 {
+			return bars, nil
+		}
+	}
+	if len(bestBars) > 0 {
+		return bestBars, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("no kline data for %s", canonical)
+}
+
+func fetchTencentKLineOnce(ctx context.Context, client *http.Client, endpoint, tc, pStr, adj string, count int) ([]KLineBar, error) {
 	param := fmt.Sprintf("%s,%s,,,%d,%s", tc, pStr, count, adj)
-	reqURL := "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + param
+	reqURL := endpoint + param
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -254,7 +379,7 @@ func FetchTencentKLine(ctx context.Context, client *http.Client, canonical strin
 		}
 	}
 	if !ok {
-		return nil, fmt.Errorf("no kline data for %s", canonical)
+		return nil, fmt.Errorf("no kline data for %s", tc)
 	}
 
 	keys := []string{adj + pStr, pStr}
@@ -267,7 +392,7 @@ func FetchTencentKLine(ctx context.Context, client *http.Client, canonical strin
 		}
 	}
 	if len(rows) == 0 {
-		return nil, fmt.Errorf("empty kline rows for %s", canonical)
+		return nil, fmt.Errorf("empty kline rows for %s", tc)
 	}
 
 	bars := make([]KLineBar, 0, len(rows))

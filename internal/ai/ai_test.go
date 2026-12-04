@@ -209,8 +209,8 @@ func TestBuildStockTools(t *testing.T) {
 	defer db.Close()
 
 	tools := BuildStockTools(market.NewService(), db)
-	if len(tools) != 11 {
-		t.Fatalf("expected 11 stock tools, got %d", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("expected 15 stock tools, got %d", len(tools))
 	}
 	for _, tool := range tools {
 		if tool.Name() == "" || tool.Description() == "" || tool.Parameters() == nil {

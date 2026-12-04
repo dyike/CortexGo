@@ -190,7 +190,10 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("migrate sqlite: %w", err)
 		}
 	}
-	return d.migrateExtended()
+	if err := d.migrateExtended(); err != nil {
+		return err
+	}
+	return d.migratePortfolio()
 }
 
 func (d *DB) seedDefaults() error {

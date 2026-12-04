@@ -181,6 +181,90 @@ func (e *Engine) ScanNow(ctx context.Context) ([]storage.SignalLog, error) {
 					}
 				}
 			}
+		case "trailing_stop":
+			// Threshold = drawdown % from 20-day peak (or paper position high water mark)
+			ddThresh := r.Threshold
+			if ddThresh <= 0 {
+				ddThresh = 8.0
+			}
+			bars, err := e.marketSvc.KLine(ctx, r.Symbol, market.PeriodDay, market.AdjustQFQ, 30)
+			if err == nil && len(bars) >= 5 {
+				peak := 0.0
+				for i := max(0, len(bars)-20); i < len(bars); i++ {
+					if bars[i].High > peak {
+						peak = bars[i].High
+					}
+				}
+				cur := bars[len(bars)-1].Close
+				if hasQ && q.Price > 0 {
+					cur = q.Price
+					if cur > peak {
+						peak = cur
+					}
+				}
+				if peak > 0 && cur > 0 {
+					ddPct := (peak - cur) / peak * 100
+					if ddPct >= ddThresh {
+						hit = true
+						dir = "sell"
+						price = cur
+						title = fmt.Sprintf("%s 触发移动止盈回撤 -%.1f%%", r.Name, ddPct)
+						detail = fmt.Sprintf("现价 %.2f 较近期高点 %.2f 回撤 %.2f%%（阈值 %.1f%%）", cur, peak, ddPct, ddThresh)
+					}
+				}
+			}
+		case "ma_below":
+			// Threshold = MA period (e.g. 10 or 20)
+			period := int(r.Threshold)
+			if period <= 1 {
+				period = 20
+			}
+			bars, err := e.marketSvc.KLine(ctx, r.Symbol, market.PeriodDay, market.AdjustQFQ, max(period+10, 40))
+			if err == nil && len(bars) >= period {
+				closes := make([]float64, len(bars))
+				for i, b := range bars {
+					closes[i] = b.Close
+				}
+				ma := indicator.SMA(closes, period)
+				lastMA := ma[len(ma)-1]
+				cur := bars[len(bars)-1].Close
+				if hasQ && q.Price > 0 {
+					cur = q.Price
+				}
+				if lastMA > 0 && cur > 0 && cur < lastMA {
+					hit = true
+					dir = "sell"
+					price = cur
+					title = fmt.Sprintf("%s 跌破 MA%d 止损线", r.Name, period)
+					detail = fmt.Sprintf("现价 %.2f 已跌破 MA%d (%.2f)，注意纪律止损", cur, period, lastMA)
+				}
+			}
+		case "vol_breakout":
+			// Threshold = min gain % (default 3%) with volume >= 1.8x 5-day avg volume
+			minGain := r.Threshold
+			if minGain <= 0 {
+				minGain = 3.0
+			}
+			bars, err := e.marketSvc.KLine(ctx, r.Symbol, market.PeriodDay, market.AdjustQFQ, 30)
+			if err == nil && len(bars) >= 10 {
+				ind := indicator.Compute(bars)
+				last := len(bars) - 1
+				volMA := ind.VolMA5[last]
+				curPct := bars[last].ChangePct
+				if hasQ && q.Price > 0 {
+					curPct = q.ChangePct
+				}
+				if volMA > 0 && bars[last].Volume >= volMA*1.8 && curPct >= minGain {
+					hit = true
+					dir = "buy"
+					price = bars[last].Close
+					if hasQ && q.Price > 0 {
+						price = q.Price
+					}
+					title = fmt.Sprintf("%s 放量突破 (%+.1f%%)", r.Name, curPct)
+					detail = fmt.Sprintf("量比 %.1fx (相对5日均量)，现价 %.2f (%+.2f%%)", bars[last].Volume/volMA, price, curPct)
+				}
+			}
 		}
 
 		if !hit {

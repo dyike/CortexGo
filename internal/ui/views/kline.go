@@ -167,6 +167,7 @@ func NewKLinePage(
 // LoadSymbol switches the active stock/ETF and loads fresh quote + chart data.
 func (p *KLinePage) LoadSymbol(symbol, name string) {
 	canon, mkt := market.NormalizeSymbol(symbol)
+	changed := canon != p.symbol
 	p.symbol = canon
 	p.mkt = mkt
 	if name != "" {
@@ -174,8 +175,24 @@ func (p *KLinePage) LoadSymbol(symbol, name string) {
 	} else {
 		p.name = market.DisplayCode(canon)
 	}
+	if changed {
+		// Clear stale quote & candles immediately so previous stock's chart is never shown under new symbol
+		p.quote = market.Quote{}
+		p.chartView.SetBars(nil)
+	}
 	p.loadQuote()
 	p.loadChart()
+}
+
+// RefreshLive refreshes the current symbol's live quote (and intraday curve if active).
+func (p *KLinePage) RefreshLive() {
+	if p.symbol == "" {
+		return
+	}
+	p.loadQuote()
+	if p.period == market.PeriodIntraday && !p.loading {
+		p.loadChart()
+	}
 }
 
 func (p *KLinePage) loadQuote() {
@@ -234,7 +251,15 @@ func (p *KLinePage) loadChart() {
 			}
 			p.loading = false
 			if err != nil {
-				emitToast(p.toast, kit.ToneDanger, "加载 K 线失败", err.Error())
+				// Free minute K-line sources may be unavailable for US/HK; auto-fallback to daily K-line cleanly
+				if period == market.Period5m || period == market.Period15m || period == market.Period60m {
+					p.period = market.PeriodDay
+					p.periodGroup.SetValue("日K")
+					emitToast(p.toast, kit.ToneInfo, "分钟 K 线暂不可用", "当前标的免费分钟线受限，已自动切换至日 K 线")
+					p.loadChart()
+					return
+				}
+				emitToast(p.toast, kit.ToneDanger, "加载 K 线失败", "行情源暂时无响应，请稍后重试")
 				return
 			}
 			p.chartView.SetBars(bars)
@@ -266,6 +291,10 @@ func (p *KLinePage) Render(cx *el.Context) el.Element {
 	)
 
 	headerRight := el.Div().Row().Items(el.Center).Gap(8).Child(
+		kit.Button("刷新", func() {
+			p.loadQuote()
+			p.loadChart()
+		}).Variant(kit.ButtonGhost).Size(30).Render(cx),
 		kit.Button("切换标的 ⌘K", func() {
 			if p.onOpenSearch != nil {
 				p.onOpenSearch()
@@ -276,7 +305,7 @@ func (p *KLinePage) Render(cx *el.Context) el.Element {
 				p.onToggleStar(p.symbol, p.name, p.mkt)
 			}
 		}).Icon(starIcon).Variant(kit.ButtonSecondary).Size(30).Render(cx),
-		kit.Button("DeepSeek 诊股", func() {
+		kit.Button("AI 诊股", func() {
 			if p.onOpenAgent != nil {
 				p.onOpenAgent(p.symbol, p.name)
 			}
@@ -285,22 +314,48 @@ func (p *KLinePage) Render(cx *el.Context) el.Element {
 
 	header := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(headerLeft, headerRight)
 
-	controls := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).Child(
+	// Compact live quote metrics strip (Open / High / Low / Amount / Turnover / PE)
+	q := p.quote
+	metric := func(k, v string) el.Element {
+		return el.Div().Row().Items(el.Center).Gap(4).Child(
+			el.Text(k).TextSize(11).TextColor(theme.Muted),
+			el.Text(v).TextSize(11).Mono(),
+		)
+	}
+	turnTxt := "—"
+	if q.Turnover > 0 {
+		turnTxt = fmt.Sprintf("%.2f%%", q.Turnover)
+	}
+	quoteStrip := el.Div().Row().Items(el.Center).Gap(16).Child(
+		metric("今开", formatPriceOrDash(q.Open)),
+		metric("最高", formatPriceOrDash(q.High)),
+		metric("最低", formatPriceOrDash(q.Low)),
+		metric("昨收", formatPriceOrDash(q.PrevClose)),
+		metric("成交额", formatAmount(q.Amount, p.mkt)),
+		metric("换手", turnTxt),
+		metric("市盈率", formatFloatOrDash(q.PE)),
+	)
+
+	controlRow1 := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).Child(
+		p.periodGroup.Render(cx),
 		el.Div().Row().Items(el.Center).Gap(8).Child(
-			p.periodGroup.Render(cx),
-			el.Div().W(el.Dp(88)).Child(p.adjustSelect.Render(cx)),
-			el.Div().W(el.Dp(96)).Child(p.drawSelect.Render(cx)),
+			el.Div().W(el.Dp(96)).Child(p.adjustSelect.Render(cx)),
+			el.Div().W(el.Dp(112)).Child(p.drawSelect.Render(cx)),
 			kit.Button("清画线", p.chartView.ClearDrawings).Variant(kit.ButtonGhost).Size(28).Render(cx),
 		),
-		el.Div().Row().Items(el.Center).Gap(8).Child(
+	)
+	controlRow2 := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).Child(
+		el.Div().Row().Items(el.Center).Gap(10).Child(
 			p.overlayGroup.Render(cx),
 			p.subGroup.Render(cx),
+		),
+		el.Div().Row().Items(el.Center).Gap(14).Child(
 			p.vpvrSwitch.Render(cx),
 			p.signalSwitch.Render(cx),
 		),
 	)
 
-	body := el.Div().HFull().Items(el.Stretch).P(16).Gap(10).Child(header, controls)
+	body := el.Div().HFull().Items(el.Stretch).P(16).Gap(8).Child(header, quoteStrip, controlRow1, controlRow2)
 	if p.loading {
 		body.Child(el.Text("正在加载行情与 K 线数据…").TextSize(12).TextColor(theme.Muted))
 	}

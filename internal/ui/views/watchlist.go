@@ -3,6 +3,7 @@ package views
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,9 @@ type WatchlistView struct {
 	activeMkt   string // "全部" | "CN" | "HK" | "US" | "ETF"
 	groupSelect *kit.SelectView
 	activeGroup string
+	sortSelect  *kit.SelectView
+	sortMode    string // "default" | "pct_desc" | "pct_asc" | "amt_desc"
+	groupInput  *kit.InputView
 	costInput   *kit.InputView
 	sharesInput *kit.InputView
 	table       *kit.TableView
@@ -69,12 +73,18 @@ func NewWatchlistView(
 		onOpenAgent:  onOpenAgent,
 		activeMkt:    "全部",
 		activeGroup:  "全部分组",
+		sortMode:     "default",
 		quotes:       make(map[string]market.Quote),
 		chipsCache:   make(map[string]market.ShareholderInfo),
+		groupInput:   kit.Input("").Placeholder("分组名 (如 核心持仓)"),
 		costInput:    kit.Input("").Placeholder("成本价"),
 		sharesInput:  kit.Input("").Placeholder("持股数"),
 		toast:        toast,
 	}
+
+	v.groupInput.OnSubmit(func(string) { v.saveSelectedPosition() })
+	v.costInput.OnSubmit(func(string) { v.saveSelectedPosition() })
+	v.sharesInput.OnSubmit(func(string) { v.saveSelectedPosition() })
 
 	groups, _ := db.ListWatchGroups()
 	groupOpts := append([]string{"全部分组"}, groups...)
@@ -83,6 +93,21 @@ func NewWatchlistView(
 		v.rebuildRows()
 	})
 	v.groupSelect.SetValue("全部分组")
+
+	v.sortSelect = kit.Select("", "默认排序", "涨幅↓", "涨幅↑", "成交额↓").OnChange(func(s string) {
+		switch s {
+		case "涨幅↓":
+			v.sortMode = "pct_desc"
+		case "涨幅↑":
+			v.sortMode = "pct_asc"
+		case "成交额↓":
+			v.sortMode = "amt_desc"
+		default:
+			v.sortMode = "default"
+		}
+		v.rebuildRows()
+	})
+	v.sortSelect.SetValue("默认排序")
 
 	v.filterGroup = kit.ToggleGroup("全部", "A股", "港股", "美股", "ETF").OnChange(func(vals []string) {
 		if len(vals) == 0 {
@@ -192,7 +217,7 @@ func NewWatchlistView(
 					v.onOpenKLine(it.Symbol, name)
 				}
 			}).
-			Item("DeepSeek 诊股", "", func() {
+			Item("AI 诊股", "", func() {
 				if v.onOpenAgent != nil {
 					v.onOpenAgent(it.Symbol, name)
 				}
@@ -215,6 +240,23 @@ func (v *WatchlistView) ReloadFromDB() {
 		return
 	}
 	v.items = items
+	if groups, err := v.db.ListWatchGroups(); err == nil {
+		groupOpts := append([]string{"全部分组"}, groups...)
+		v.groupSelect.SetOptions(groupOpts...)
+		if v.activeGroup != "全部分组" {
+			found := false
+			for _, g := range groups {
+				if g == v.activeGroup {
+					found = true
+					break
+				}
+			}
+			if !found {
+				v.activeGroup = "全部分组"
+			}
+		}
+		v.groupSelect.SetValue(v.activeGroup)
+	}
 	v.rebuildRows()
 	if v.selectedSym == "" && len(v.filtered) > 0 {
 		v.selectSymbol(v.filtered[0].Symbol)
@@ -288,14 +330,68 @@ func (v *WatchlistView) RefreshQuotes() {
 			}
 			v.lastRefreshed = time.Now()
 			v.rebuildRows()
+			if v.selectedSym != "" {
+				v.refreshIntraday(v.selectedSym)
+			}
 		})
 	}()
+}
+
+func (v *WatchlistView) refreshIntraday(sym string) {
+	go func(target string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		pts, prev, err := v.marketSvc.Intraday(ctx, target)
+		if err != nil {
+			return
+		}
+		core.Update(func() {
+			if v.selectedSym == target {
+				v.intradayPts = pts
+				v.intradayPrev = prev
+			}
+		})
+	}(sym)
+}
+
+func (v *WatchlistView) saveSelectedPosition() {
+	if v.selectedSym == "" {
+		return
+	}
+	grp := strings.TrimSpace(v.groupInput.Value())
+	if grp == "" {
+		grp = "默认自选"
+	}
+	var cost, shares float64
+	if raw := strings.TrimSpace(v.costInput.Value()); raw != "" {
+		val, err := strconv.ParseFloat(raw, 64)
+		if err != nil || val < 0 {
+			emitToast(v.toast, kit.ToneDanger, "成本价格式无效", "请输入非负数字")
+			return
+		}
+		cost = val
+	}
+	if raw := strings.TrimSpace(v.sharesInput.Value()); raw != "" {
+		val, err := strconv.ParseFloat(raw, 64)
+		if err != nil || val < 0 {
+			emitToast(v.toast, kit.ToneDanger, "持股数格式无效", "请输入非负数字")
+			return
+		}
+		shares = val
+	}
+	if err := v.db.UpdateWatchPosition(v.selectedSym, grp, cost, shares); err != nil {
+		emitToast(v.toast, kit.ToneDanger, "保存持仓失败", err.Error())
+		return
+	}
+	v.ReloadFromDB()
+	emitToast(v.toast, kit.ToneSuccess, "已保存持仓与分组", fmt.Sprintf("分组「%s」已更新", grp))
 }
 
 func (v *WatchlistView) selectSymbol(sym string) {
 	v.selectedSym = sym
 	for _, it := range v.items {
 		if it.Symbol == sym {
+			v.groupInput.SetValue(it.GroupName)
 			if it.CostPrice > 0 {
 				v.costInput.SetValue(fmt.Sprintf("%.2f", it.CostPrice))
 			} else {
@@ -351,6 +447,20 @@ func (v *WatchlistView) rebuildRows() {
 			v.filtered = append(v.filtered, it)
 		}
 	}
+	switch v.sortMode {
+	case "pct_desc":
+		sort.SliceStable(v.filtered, func(i, j int) bool {
+			return v.quotes[v.filtered[i].Symbol].ChangePct > v.quotes[v.filtered[j].Symbol].ChangePct
+		})
+	case "pct_asc":
+		sort.SliceStable(v.filtered, func(i, j int) bool {
+			return v.quotes[v.filtered[i].Symbol].ChangePct < v.quotes[v.filtered[j].Symbol].ChangePct
+		})
+	case "amt_desc":
+		sort.SliceStable(v.filtered, func(i, j int) bool {
+			return v.quotes[v.filtered[i].Symbol].Amount > v.quotes[v.filtered[j].Symbol].Amount
+		})
+	}
 	rows := make([][]string, len(v.filtered))
 	for i, it := range v.filtered {
 		q, has := v.quotes[it.Symbol]
@@ -394,13 +504,40 @@ func (v *WatchlistView) renderToolbar(cx *el.Context) el.Element {
 	left := el.Div().Row().Items(el.Center).Gap(10).Child(
 		v.filterGroup.Render(cx),
 		el.Div().W(el.Dp(116)).Child(v.groupSelect.Render(cx)),
+		el.Div().W(el.Dp(104)).Child(v.sortSelect.Render(cx)),
 	)
 	right := el.Div().Row().Items(el.Center).Gap(8)
+	// Aggregate portfolio P/L across holdings when cost & shares are configured
+	var totalCost, totalVal float64
+	for _, it := range v.filtered {
+		if it.CostPrice > 0 && it.Shares > 0 {
+			if q, ok := v.quotes[it.Symbol]; ok && q.Price > 0 {
+				totalCost += it.CostPrice * it.Shares
+				totalVal += q.Price * it.Shares
+			}
+		}
+	}
+	if totalCost > 0 {
+		if v.cfgMgr.Get().PrivacyMode {
+			right.Child(el.Div().Px(8).Py(3).Rounded(theme.RadiusSm).Bg(theme.Surface).Border(1, theme.Border).Child(
+				el.Text("持仓 ****").TextSize(11).Mono().TextColor(theme.Muted),
+			))
+		} else {
+			pnl := totalVal - totalCost
+			pnlPct := pnl / totalCost * 100
+			mc := ui.GetMarketColors(v.cfgMgr.Get().ColorScheme)
+			right.Child(el.Div().Px(8).Py(3).Rounded(theme.RadiusSm).Bg(mc.DeltaBg(pnl)).Child(
+				el.Text(fmt.Sprintf("持仓浮盈 %+.0f (%+.2f%%)", pnl, pnlPct)).TextSize(11).Mono().Bold().TextColor(mc.DeltaColor(pnl)),
+			))
+		}
+	}
 	if !v.lastRefreshed.IsZero() {
 		right.Child(el.Text("更新 " + v.lastRefreshed.Format("15:04:05")).TextSize(12).Mono().TextColor(theme.Muted))
 	}
 	right.Child(
-		kit.Button("刷新", v.RefreshQuotes).Variant(kit.ButtonSecondary).Size(30).Render(cx),
+		el.Div().W(el.Dp(72)).Child(
+			kit.Button("刷新", v.RefreshQuotes).Loading(v.loading).Variant(kit.ButtonSecondary).Size(30).Render(cx),
+		),
 		kit.Button("添加自选", func() {
 			if v.onOpenSearch != nil {
 				v.onOpenSearch()
@@ -479,27 +616,44 @@ func (v *WatchlistView) renderDetailPane(cx *el.Context) el.Element {
 		))
 	}
 
-	// Position cost / shares & live P/L
-	posBox := el.Div().Gap(6).Items(el.Stretch)
-	if item.CostPrice > 0 && item.Shares > 0 && q.Price > 0 {
+	// Position cost / shares & live P/L (fixed-height layout to prevent vertical jump when toggling PrivacyMode)
+	privacy := v.cfgMgr.Get().PrivacyMode
+	pnlLabel := "—"
+	pnlCol := theme.Muted
+	if privacy {
+		pnlLabel = "**** (****)"
+	} else if item.CostPrice > 0 && item.Shares > 0 && q.Price > 0 {
 		pnl := (q.Price - item.CostPrice) * item.Shares
 		pnlPct := (q.Price - item.CostPrice) / item.CostPrice * 100
-		pnlCol := mc.DeltaColor(pnl)
-		posBox.Child(el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-			el.Text("持仓盈亏").TextSize(11).TextColor(theme.Muted),
-			el.Text(fmt.Sprintf("%+.2f (%+.2f%%)", pnl, pnlPct)).TextSize(12).Mono().Bold().TextColor(pnlCol),
-		))
+		pnlLabel = fmt.Sprintf("%+.2f (%+.2f%%)", pnl, pnlPct)
+		pnlCol = mc.DeltaColor(pnl)
 	}
-	posBox.Child(el.Div().Row().Items(el.Center).Gap(6).Child(
-		el.Div().Grow().Child(v.costInput.Render(cx)),
-		el.Div().Grow().Child(v.sharesInput.Render(cx)),
-		kit.Button("保存", func() {
-			cost, _ := strconv.ParseFloat(strings.TrimSpace(v.costInput.Value()), 64)
-			shares, _ := strconv.ParseFloat(strings.TrimSpace(v.sharesInput.Value()), 64)
-			_ = v.db.UpdateWatchPosition(v.selectedSym, item.GroupName, cost, shares)
-			v.ReloadFromDB()
-		}).Variant(kit.ButtonSecondary).Size(30).Render(cx),
-	))
+	pnlRow := el.Div().H(el.Dp(20)).Row().Items(el.Center).Justify(el.SpaceBetween).Child(
+		el.Text("持仓盈亏").TextSize(11).TextColor(theme.Muted),
+		el.Text(pnlLabel).TextSize(12).Mono().Bold().TextColor(pnlCol),
+	)
+
+	var editRow el.Element
+	if privacy {
+		editRow = el.Div().H(el.Dp(32)).Px(10).Rounded(theme.RadiusSm).Bg(theme.Bg).Row().Items(el.Center).Justify(el.SpaceBetween).Child(
+			el.Text("成本 **** · 股数 ****").TextSize(11).Mono().TextColor(theme.Muted),
+			el.Div().Row().Items(el.Center).Gap(4).Child(
+				kit.Icon(kit.IconLock).Size(12).Color(theme.PrimaryText).Render(cx),
+				el.Text("⌘⇧H").TextSize(10).Mono().TextColor(theme.PrimaryText),
+			),
+		)
+	} else {
+		editRow = el.Div().H(el.Dp(32)).Row().Items(el.Center).Gap(6).Child(
+			el.Div().Grow().Child(v.costInput.Render(cx)),
+			el.Div().Grow().Child(v.sharesInput.Render(cx)),
+			kit.Button("保存", v.saveSelectedPosition).Variant(kit.ButtonSecondary).Size(30).Render(cx),
+		)
+	}
+	posBox := el.Div().Gap(6).Items(el.Stretch).Child(
+		pnlRow,
+		v.groupInput.Render(cx),
+		editRow,
+	)
 
 	sparkBox := el.Div().Gap(6).Items(el.Stretch).Child(
 		el.Text("分时走势").TextSize(11).TextColor(theme.Muted),

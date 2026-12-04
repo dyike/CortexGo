@@ -36,7 +36,7 @@ func TestAppHeadlessRenderAllPages(t *testing.T) {
 	})
 	defer w.Close()
 
-	pages := []string{"watchlist", "kline", "market", "agent", "monitor", "settings"}
+	pages := []string{"watchlist", "kline", "market", "agent", "monitor", "trading", "settings"}
 	for _, id := range pages {
 		application.SelectPage(id)
 		pngBytes, err := w.Screenshot()

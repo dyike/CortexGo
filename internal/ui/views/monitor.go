@@ -58,15 +58,22 @@ type MonitorPage struct {
 	planNoteIn *kit.InputView
 	plans      []storage.TradePlan
 
-	// Recommendations & strategy/prompt backtest
+	// Recommendations & strategy/portfolio/prompt backtest
 	btSubGrp      *kit.ToggleGroupView
-	btSubMode     string // "strategy" | "prompt" | "recommend"
+	btSubMode     string // "strategy" | "portfolio" | "prompt" | "recommend"
 	stratSymIn    *kit.InputView
 	stratKindSel  *kit.SelectView
 	stratSLIn     *kit.InputView
 	stratTPIn     *kit.InputView
 	stratRes      *backtest.StrategyResult
 	stratRunning  bool
+
+	portSymsIn    *kit.InputView
+	portMaxPosIn  *kit.InputView
+	portTrailIn   *kit.InputView
+	portTimingMA  int
+	portRes       *backtest.PortfolioResult
+	portRunning   bool
 
 	replaySymIn   *kit.InputView
 	replayTplSel  *kit.SelectView
@@ -100,8 +107,8 @@ func NewMonitorPage(
 		onOpenKLine:  onOpenKLine,
 		activeTab:    "alerts",
 		symInput:     kit.Input("").Placeholder("股票代码，如 600519 / NVDA"),
-		kindSelect:   kit.Select("", "价格突破", "价格跌破", "涨幅超%", "跌幅超%", "日K多指标共振"),
-		threshInput:  kit.Input("").Placeholder("阈值 (如 1600 或 3.5)"),
+		kindSelect:   kit.Select("", "价格突破", "价格跌破", "涨幅超%", "跌幅超%", "日K多指标共振", "移动止盈回撤%", "跌破MA均线", "放量突破%"),
+		threshInput:  kit.Input("").Placeholder("阈值 (如 1600 / 8 / 20)"),
 		reviewDoc:    markdown.New("").StreamFade(true),
 		planSymIn:    kit.Input("").Placeholder("标的代码"),
 		planDirSel:   kit.Select("", "买入", "卖出", "观望", "复盘笔记"),
@@ -111,6 +118,10 @@ func NewMonitorPage(
 		stratKindSel: kit.Select("", "多指标共振买卖点", "MA5/MA20 双均线趋势", "MACD 金叉死叉", "神奇九转反转", "MASS 梅斯反转"),
 		stratSLIn:    kit.Input("").Placeholder("止损% (默认8)"),
 		stratTPIn:    kit.Input("").Placeholder("止盈% (默认20)"),
+		portSymsIn:   kit.Input("").Placeholder("逗号分隔代码(留空用自选股/核心龙头)"),
+		portMaxPosIn: kit.Input("").Placeholder("最大持仓数 (默认4)"),
+		portTrailIn:  kit.Input("").Placeholder("移动止盈% (默认10)"),
+		portTimingMA: 20,
 		replaySymIn:  kit.Input("").Placeholder("回放标的，如 600519"),
 		replayTplSel: kit.Select("", "多维技术诊股", "板块资金轮动扫描", "自选股持仓体检", "游资与筹码分析"),
 		toast:        toast,
@@ -121,16 +132,29 @@ func NewMonitorPage(
 	p.stratKindSel.SetValue("多指标共振买卖点")
 	p.stratSLIn.SetValue("8")
 	p.stratTPIn.SetValue("20")
+	p.portMaxPosIn.SetValue("4")
+	p.portTrailIn.SetValue("10")
 	p.replaySymIn.SetValue("sh600519")
 	p.replayTplSel.SetValue("多维技术诊股")
 
-	p.btSubGrp = kit.ToggleGroup("策略回测", "提示词回放", "AI推荐统计").OnChange(func(vals []string) {
+	p.symInput.OnSubmit(func(string) { p.addRule() })
+	p.threshInput.OnSubmit(func(string) { p.addRule() })
+	p.stratSymIn.OnSubmit(func(string) { p.runStrategyBacktest() })
+	p.stratSLIn.OnSubmit(func(string) { p.runStrategyBacktest() })
+	p.stratTPIn.OnSubmit(func(string) { p.runStrategyBacktest() })
+	p.replaySymIn.OnSubmit(func(string) { p.runPromptReplay() })
+	p.reloadPromptTemplates()
+
+	p.btSubGrp = kit.ToggleGroup("策略回测", "组合实战回测", "提示词回放", "AI推荐统计").OnChange(func(vals []string) {
 		if len(vals) == 0 {
 			return
 		}
 		switch vals[0] {
+		case "组合实战回测":
+			p.btSubMode = "portfolio"
 		case "提示词回放":
 			p.btSubMode = "prompt"
+			p.reloadPromptTemplates()
 		case "AI推荐统计":
 			p.btSubMode = "recommend"
 			p.reloadBacktest()
@@ -295,6 +319,36 @@ func (p *MonitorPage) reloadAlerts() {
 	}
 }
 
+func (p *MonitorPage) reloadPromptTemplates() {
+	tpls, err := p.db.ListPromptTemplates()
+	if err != nil || len(tpls) == 0 {
+		return
+	}
+	names := make([]string, 0, len(tpls))
+	for _, t := range tpls {
+		if t.Name != "" {
+			names = append(names, t.Name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	cur := p.replayTplSel.Value()
+	p.replayTplSel.SetOptions(names...)
+	found := false
+	for _, n := range names {
+		if n == cur {
+			found = true
+			break
+		}
+	}
+	if found {
+		p.replayTplSel.SetValue(cur)
+	} else {
+		p.replayTplSel.SetValue(names[0])
+	}
+}
+
 func (p *MonitorPage) reloadReviews() {
 	if reps, err := p.db.ListReviewReports(30); err == nil {
 		p.reports = reps
@@ -327,6 +381,12 @@ func (p *MonitorPage) addRule() {
 		kind = "pct_above"
 	case "跌幅超%":
 		kind = "pct_below"
+	case "移动止盈回撤%":
+		kind = "trailing_stop"
+	case "跌破MA均线":
+		kind = "ma_below"
+	case "放量突破%":
+		kind = "vol_breakout"
 	}
 	var thresh float64
 	if kind != "signal_resonance" {
@@ -460,12 +520,16 @@ func (p *MonitorPage) Render(cx *el.Context) el.Element {
 }
 
 func (p *MonitorPage) renderAlerts(cx *el.Context) el.Element {
+	scanLbl := "立即扫描"
+	if p.scanning {
+		scanLbl = "扫描中…"
+	}
 	addBar := el.Div().P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
 		el.Div().W(el.Dp(180)).Child(p.symInput.Render(cx)),
-		el.Div().W(el.Dp(135)).Child(p.kindSelect.Render(cx)),
-		el.Div().W(el.Dp(140)).Child(p.threshInput.Render(cx)),
+		el.Div().W(el.Dp(168)).Child(p.kindSelect.Render(cx)),
+		el.Div().W(el.Dp(156)).Child(p.threshInput.Render(cx)),
 		kit.Button("添加监控", p.addRule).Icon(kit.IconPlus).Size(32).Render(cx),
-		kit.Button("立即扫描", p.scanNow).Variant(kit.ButtonSecondary).Size(32).Render(cx),
+		kit.Button(scanLbl, p.scanNow).Variant(kit.ButtonSecondary).Size(32).Render(cx),
 	)
 
 	rulesBox := el.Div().P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
@@ -511,7 +575,7 @@ func (p *MonitorPage) renderReviewList(cx *el.Context) el.Element {
 
 	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
 	if len(p.reports) == 0 {
-		list.Child(el.Text("暂无复盘归档，点击上方按钮由 DeepSeek 一键生成。").TextSize(12).TextColor(theme.Muted).P(8))
+		list.Child(el.Text("暂无复盘归档，点击上方按钮由 AI 一键生成。").TextSize(12).TextColor(theme.Muted).P(8))
 	} else {
 		for _, r := range p.reports {
 			rep := r
@@ -553,7 +617,7 @@ func (p *MonitorPage) renderReviewContent(cx *el.Context) el.Element {
 	if p.activeRepID == 0 && !p.generating {
 		inner.Child(
 			el.Text("盘前策略与每日复盘").TextSize(18).Bold(),
-			el.Text("点击左侧「盘前必读」或「每日复盘」，DeepSeek 将自动汇总大盘指数、主力资金流向、财联社快讯与自选股表现，生成 Markdown 投研报告并归档。").TextSize(13).TextColor(theme.Muted),
+			el.Text("点击左侧「盘前必读」或「每日复盘」，AI 将自动汇总大盘指数、主力资金流向、财联社快讯与自选股表现，生成 Markdown 投研报告并归档。").TextSize(13).TextColor(theme.Muted),
 		)
 	} else {
 		inner.Child(p.reviewDoc.Render(cx))
@@ -724,6 +788,8 @@ func (p *MonitorPage) renderBacktest(cx *el.Context) el.Element {
 
 	var pane el.Element
 	switch p.btSubMode {
+	case "portfolio":
+		pane = p.renderPortfolioBacktestPane(cx)
 	case "prompt":
 		pane = p.renderPromptReplayPane(cx)
 	case "recommend":
@@ -737,12 +803,16 @@ func (p *MonitorPage) renderBacktest(cx *el.Context) el.Element {
 func (p *MonitorPage) renderStrategyBacktestPane(cx *el.Context) el.Element {
 	mc := ui.GetMarketColors(p.cfgMgr.Get().ColorScheme)
 
+	stratBtnLbl := "运行策略回测"
+	if p.stratRunning {
+		stratBtnLbl = "回测中…"
+	}
 	ctrl := el.Div().P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
 		el.Div().W(el.Dp(130)).Child(p.stratSymIn.Render(cx)),
 		el.Div().W(el.Dp(168)).Child(p.stratKindSel.Render(cx)),
 		el.Div().W(el.Dp(100)).Child(p.stratSLIn.Render(cx)),
 		el.Div().W(el.Dp(100)).Child(p.stratTPIn.Render(cx)),
-		kit.Button("运行策略回测", p.runStrategyBacktest).Size(32).Render(cx),
+		kit.Button(stratBtnLbl, p.runStrategyBacktest).Size(32).Render(cx),
 	)
 
 	if p.stratRes == nil {
@@ -799,17 +869,21 @@ func (p *MonitorPage) renderStrategyBacktestPane(cx *el.Context) el.Element {
 func (p *MonitorPage) renderPromptReplayPane(cx *el.Context) el.Element {
 	mc := ui.GetMarketColors(p.cfgMgr.Get().ColorScheme)
 
+	replayBtnLbl := "开始防未来数据回放"
+	if p.replayRunning {
+		replayBtnLbl = "回放中…"
+	}
 	ctrl := el.Div().P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
 		el.Div().W(el.Dp(140)).Child(p.replaySymIn.Render(cx)),
 		el.Div().W(el.Dp(180)).Child(p.replayTplSel.Render(cx)),
-		kit.Button("开始防未来数据回放", p.runPromptReplay).Size(32).Render(cx),
+		kit.Button(replayBtnLbl, p.runPromptReplay).Size(32).Render(cx),
 	)
 
 	card := el.Div().Grow().MinH(el.Dp(0)).P(16).Gap(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch)
 	if p.replayRes == nil {
 		card.Child(
-			el.Text("DeepSeek 提示词历史回放（防未来数据）").TextSize(16).Bold(),
-			el.Text("系统将在过去 4 个历史交易日严格截断 K 线与指标数据，让 DeepSeek 仅依据当时可见数据给出 [看多]/[观望]/[看空] 判断，随后对比未来 5日/10日 真实涨跌幅统计命中率。").TextSize(13).TextColor(theme.Muted),
+			el.Text("AI 提示词历史回放（防未来数据）").TextSize(16).Bold(),
+			el.Text("系统将在过去 4 个历史交易日严格截断 K 线与指标数据，让 AI 仅依据当时可见数据给出 [看多]/[观望]/[看空] 判断，随后对比未来 5日/10日 真实涨跌幅统计命中率。").TextSize(13).TextColor(theme.Muted),
 		)
 	} else {
 		r := p.replayRes
@@ -853,7 +927,7 @@ func (p *MonitorPage) renderRecommendBacktestPane(cx *el.Context) el.Element {
 	listCard := el.Div().Grow().MinH(el.Dp(0)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch)
 	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
 	if len(p.recs) == 0 {
-		list.Child(el.Text("暂无 AI 推荐记录。在 DeepSeek 投研中给出明确关注建议时会自动调用 save_recommendation 记入本表，支持与沪深300对比计算超额收益。").TextSize(12).TextColor(theme.Muted).P(10))
+		list.Child(el.Text("暂无 AI 推荐记录。在 AI 投研中给出明确关注建议时会自动调用 save_recommendation 记入本表，支持与沪深300对比计算超额收益。").TextSize(12).TextColor(theme.Muted).P(10))
 	}
 	for _, r := range p.recs {
 		rec := r
@@ -930,9 +1004,169 @@ func ruleKindLabel(kind string, thresh float64) string {
 		return fmt.Sprintf("涨幅 ≥ +%.1f%%", thresh)
 	case "pct_below":
 		return fmt.Sprintf("跌幅 ≤ -%.1f%%", thresh)
+	case "trailing_stop":
+		return fmt.Sprintf("移动止盈回撤 ≥ %.1f%%", thresh)
+	case "ma_below":
+		return fmt.Sprintf("跌破 MA%.0f 止损", thresh)
+	case "vol_breakout":
+		return fmt.Sprintf("放量突破 ≥ +%.1f%%", thresh)
 	default:
 		return "日K多指标共振买卖点"
 	}
+}
+
+func (p *MonitorPage) runPortfolioBacktest() {
+	if p.portRunning {
+		return
+	}
+	raw := strings.TrimSpace(p.portSymsIn.Value())
+	var syms []string
+	if raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				syms = append(syms, s)
+			}
+		}
+	} else if p.db != nil {
+		if items, err := p.db.ListWatchlist(); err == nil {
+			for _, it := range items {
+				syms = append(syms, it.Symbol)
+			}
+		}
+	}
+	if len(syms) == 0 {
+		syms = []string{"sh600519", "sz300750", "sh600036", "sh601318", "sz002594", "sh600900"}
+	}
+
+	kind := backtest.StrategyResonance
+	switch p.stratKindSel.Value() {
+	case "MA5/MA20 双均线趋势":
+		kind = backtest.StrategyMACross
+	case "MACD 金叉死叉":
+		kind = backtest.StrategyMACD
+	case "神奇九转反转":
+		kind = backtest.StrategyNineTurn
+	case "MASS 梅斯反转":
+		kind = backtest.StrategyMass
+	}
+	maxPos, _ := strconv.Atoi(strings.TrimSpace(p.portMaxPosIn.Value()))
+	if maxPos <= 0 {
+		maxPos = 4
+	}
+	sl, _ := strconv.ParseFloat(strings.TrimSpace(p.stratSLIn.Value()), 64)
+	trail, _ := strconv.ParseFloat(strings.TrimSpace(p.portTrailIn.Value()), 64)
+	tp, _ := strconv.ParseFloat(strings.TrimSpace(p.stratTPIn.Value()), 64)
+	timingMA := p.portTimingMA
+
+	p.portRunning = true
+	p.showAlert(kit.ToneInfo, "组合实战回测中", fmt.Sprintf("正在回测 %d 只标的（次日开盘成交 + T+1 + 涨跌停 + 沪深300择时）…", len(syms)))
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		res, err := backtest.RunPortfolio(ctx, p.marketSvc, backtest.PortfolioParams{
+			Symbols:            syms,
+			Strategy:           kind,
+			BarsCount:          360,
+			MaxPositions:       maxPos,
+			StopLossPct:        sl,
+			TrailingStopPct:    trail,
+			TakeProfitPct:      tp,
+			CommissionPct:      0.03,
+			StampDutyPct:       0.05,
+			SlippagePct:        0.1,
+			NextOpenFill:       true,
+			EnforceTPlus1:      true,
+			EnforceLimitUpDown: true,
+			MarketTimingMA:     timingMA,
+		})
+		core.Update(func() {
+			p.portRunning = false
+			if err != nil {
+				p.showAlert(kit.ToneDanger, "组合回测失败", err.Error())
+				return
+			}
+			r := res
+			p.portRes = &r
+			p.showAlert(kit.ToneSuccess, "组合回测完成", fmt.Sprintf("总收益 %+.2f%% · 样本外 %+.2f%%", r.TotalReturnPct, r.OutSampleReturnPct))
+		})
+	}()
+}
+
+func (p *MonitorPage) renderPortfolioBacktestPane(cx *el.Context) el.Element {
+	mc := ui.GetMarketColors(p.cfgMgr.Get().ColorScheme)
+
+	btnLbl := "运行组合实战回测"
+	if p.portRunning {
+		btnLbl = "回测中…"
+	}
+	timingLbl := fmt.Sprintf("大盘择时: MA%d", p.portTimingMA)
+	if p.portTimingMA == 0 {
+		timingLbl = "大盘择时: 关"
+	}
+	ctrl := el.Div().P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
+		el.Div().Grow().Child(p.portSymsIn.Render(cx)),
+		el.Div().W(el.Dp(156)).Child(p.stratKindSel.Render(cx)),
+		el.Div().W(el.Dp(90)).Child(p.portMaxPosIn.Render(cx)),
+		el.Div().W(el.Dp(95)).Child(p.portTrailIn.Render(cx)),
+		kit.Button(timingLbl, func() {
+			switch p.portTimingMA {
+			case 20:
+				p.portTimingMA = 60
+			case 60:
+				p.portTimingMA = 0
+			default:
+				p.portTimingMA = 20
+			}
+		}).Variant(kit.ButtonGhost).Size(32).Render(cx),
+		kit.Button(btnLbl, p.runPortfolioBacktest).Size(32).Render(cx),
+	)
+
+	if p.portRes == nil {
+		empty := el.Div().Grow().P(24).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Start).Child(
+			el.Text("多标的组合实战回测引擎（防过拟合版）").TextSize(16).Bold(),
+			el.Text("严格模拟 A 股实战约束：次日开盘价成交（消除收盘偷价）、T+1 限制、涨跌停拦截、印花税 + 滑点、大盘沪深300均线择时过滤，并自动输出 70% 样本内 vs 30% 样本外收益对比。").TextSize(13).TextColor(theme.Muted),
+		)
+		return el.Div().Grow().MinH(el.Dp(0)).Gap(12).Items(el.Stretch).Child(ctrl, empty)
+	}
+
+	r := p.portRes
+	kpi := func(label, val string, col color.NRGBA) el.Element {
+		return el.Div().Grow().Gap(2).Child(
+			el.Text(label).TextSize(11).TextColor(theme.Muted),
+			el.Text(val).TextSize(14).Mono().Bold().TextColor(col),
+		)
+	}
+	kpiCard := el.Div().P(14).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Gap(10).Child(
+		kpi("组合总收益", fmt.Sprintf("%+.2f%%", r.TotalReturnPct), mc.DeltaColor(r.TotalReturnPct)),
+		kpi("超额(vs300)", fmt.Sprintf("%+.2f%%", r.ExcessReturnPct), mc.DeltaColor(r.ExcessReturnPct)),
+		kpi("最大回撤", fmt.Sprintf("-%.2f%%", r.MaxDrawdownPct), mc.Down),
+		kpi("夏普 / 卡玛", fmt.Sprintf("%.2f / %.2f", r.SharpeRatio, r.CalmarRatio), theme.Text),
+		kpi("样本内(70%)", fmt.Sprintf("%+.2f%% (S %.2f)", r.InSampleReturnPct, r.InSampleSharpe), mc.DeltaColor(r.InSampleReturnPct)),
+		kpi("样本外(30%)", fmt.Sprintf("%+.2f%% (S %.2f)", r.OutSampleReturnPct, r.OutSampleSharpe), mc.DeltaColor(r.OutSampleReturnPct)),
+	)
+
+	chartCard := el.Div().P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
+		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
+			el.Text(fmt.Sprintf("组合净值 (%d 只标的 · %s ~ %s · 涨跌停拦截 %d 次)", r.SymbolCount, r.StartDate, r.EndDate, r.SkippedLimitOrders)).TextSize(13).Bold(),
+			el.Text(fmt.Sprintf("胜率 %.1f%% · 获利因子 %.2f · %d 笔", r.WinRatePct, r.ProfitFactor, r.TradeCount)).TextSize(11).Mono().TextColor(theme.PrimaryText),
+		),
+		chart.EquityCurve(r.Curve),
+	)
+
+	tradesCard := el.Div().Grow().MinH(el.Dp(110)).P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
+		el.Text(fmt.Sprintf("组合成交明细 (%d 笔)", r.TradeCount)).TextSize(13).Bold(),
+	)
+	tList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	for i := len(r.Trades) - 1; i >= 0; i-- {
+		tr := r.Trades[i]
+		tList.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusSm).Bg(theme.Bg).Row().Items(el.Center).Justify(el.SpaceBetween).Child(
+			el.Text(fmt.Sprintf("[%s] %s → %s (%d日) 买 %.2f / 卖 %.2f · %s", market.DisplayCode(tr.Symbol), tr.EntryDate, tr.ExitDate, tr.HoldDays, tr.EntryPrice, tr.ExitPrice, tr.ExitReason)).TextSize(11).Mono(),
+			el.Text(fmt.Sprintf("%+.2f%%", tr.ReturnPct)).TextSize(12).Mono().Bold().TextColor(mc.DeltaColor(tr.ReturnPct)),
+		))
+	}
+	tradesCard.Child(tList)
+
+	return el.Div().Grow().MinH(el.Dp(0)).Gap(10).Items(el.Stretch).Child(ctrl, kpiCard, chartCard, tradesCard)
 }
 
 func enabledLabel(on bool) string {

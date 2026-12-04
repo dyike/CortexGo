@@ -28,6 +28,10 @@ func BuildStockTools(marketSvc *market.Service, db *storage.DB) []types.Tool {
 		&futuresPolicyTool{marketSvc: marketSvc},
 		&knowledgeSearchTool{db: db},
 		&saveRecommendTool{db: db},
+		&marketBreadthTool{marketSvc: marketSvc},
+		&fundamentalCheckTool{marketSvc: marketSvc},
+		&portfolioStatusTool{marketSvc: marketSvc, db: db},
+		&positionSizeTool{db: db},
 	}
 }
 
@@ -245,7 +249,7 @@ type watchlistTool struct {
 func (t *watchlistTool) Name() string  { return "get_watchlist" }
 func (t *watchlistTool) Label() string { return "自选股列表" }
 func (t *watchlistTool) Description() string {
-	return "获取用户当前的自选股列表及每只标的的最新实时价格与涨跌幅。"
+	return "获取用户当前的自选股列表及每只标的的最新实时价格与涨跌幅。仅当用户明确询问自己的自选股、持仓或要求结合自选池评估时才调用；解读一般财经快讯、宏观政策或单只个股时不要调用。"
 }
 func (t *watchlistTool) Parameters() any {
 	return map[string]any{"type": "object", "properties": map[string]any{}}

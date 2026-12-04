@@ -74,38 +74,40 @@ func (m MarketColors) DeltaBg(delta float64) color.NRGBA {
 	return color.NRGBA{R: 0x8B, G: 0x94, B: 0x9E, A: 0x16}
 }
 
-// RegisterThemes registers CortexGo's balanced tonal themes:
-// subtle outlines on interactive controls, quiet hairlines on primary surfaces, zero inner-box clutter.
+// RegisterThemes registers CortexGo's refined obsidian-charcoal dark & crisp-neutral light themes
+// inspired by modern native macOS workspaces (Claude Desktop / Linear / Herdr):
+// neutral surfaces, hairline dividers, and calm non-garish highlights.
 func RegisterThemes() {
 	dark := theme.Dark()
-	dark.Bg = theme.RGB(0x0E1117)
-	dark.Surface = theme.RGB(0x141922)
-	dark.Subtle = theme.RGB(0x1B222E)
-	dark.SubtleHover = theme.RGB(0x232B3A)
-	dark.Border = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x16}
-	dark.Outline = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x1A}
+	dark.Bg = theme.RGB(0x141416)
+	dark.Surface = theme.RGB(0x1B1B1E)
+	dark.Subtle = theme.RGB(0x26262A)
+	dark.SubtleHover = theme.RGB(0x303036)
+	dark.Border = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x12}
+	dark.Outline = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x16}
 	dark.Frameless = false
-	dark.Text = theme.RGB(0xE6EDF3)
-	dark.Muted = theme.RGB(0x7D8590)
-	dark.Primary = theme.RGB(0x3B82F6)
-	dark.PrimaryHover = theme.RGB(0x2563EB)
-	dark.PrimaryText = theme.RGB(0x60A5FA)
-	dark.Highlight = color.NRGBA{R: 0x3B, G: 0x82, B: 0xF6, A: 0x1F}
+	dark.Text = theme.RGB(0xECECEF)
+	dark.Muted = theme.RGB(0x84848D)
+	dark.Primary = theme.RGB(0x4F8EF7)
+	dark.PrimaryHover = theme.RGB(0x3B7CE6)
+	dark.PrimaryText = theme.RGB(0x7AB3FF)
+	dark.Highlight = color.NRGBA{R: 0x4F, G: 0x8E, B: 0xF7, A: 0x38}
 	theme.Register("cortex-dark", dark)
 
 	light := theme.Light()
-	light.Bg = theme.RGB(0xF6F7F9)
+	light.Bg = theme.RGB(0xFAFAFB)
 	light.Surface = theme.RGB(0xFFFFFF)
-	light.Subtle = theme.RGB(0xEEF1F5)
-	light.SubtleHover = theme.RGB(0xE4E8EE)
-	light.Border = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0x14}
-	light.Outline = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0x18}
+	light.Subtle = theme.RGB(0xF1F1F4)
+	light.SubtleHover = theme.RGB(0xE7E7EC)
+	light.Border = color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0x10}
+	light.Outline = color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0x16}
 	light.Frameless = false
-	light.Text = theme.RGB(0x111827)
-	light.Muted = theme.RGB(0x6B7280)
+	light.Text = theme.RGB(0x18181B)
+	light.Muted = theme.RGB(0x71717A)
 	light.Primary = theme.RGB(0x2563EB)
 	light.PrimaryHover = theme.RGB(0x1D4ED8)
 	light.PrimaryText = theme.RGB(0x1D4ED8)
+	light.Highlight = color.NRGBA{R: 0x25, G: 0x63, B: 0xEB, A: 0x22}
 	theme.Register("cortex-light", light)
 }
 

@@ -46,10 +46,13 @@ type MarketPage struct {
 	fundEsts     []market.FundEstimate
 	futuresList  []market.FuturesSnapshot
 	policyEvents []market.CalendarEvent
-	scanModeGrp  *kit.ToggleGroupView
-	scanMode     scanner.ScanMode
-	scanHits     []scanner.ScanHit
-	scanning     bool
+	scanModeGrp   *kit.ToggleGroupView
+	scanPoolGrp   *kit.ToggleGroupView
+	scanMode      scanner.ScanMode
+	scanPool      scanner.ScanPool
+	scanFundCheck bool
+	scanHits      []scanner.ScanHit
+	scanning      bool
 
 	sentiment    *market_sentiment.Snapshot
 	sentLoading  bool
@@ -87,10 +90,14 @@ func NewMarketPage(
 		activeTab:     "news",
 		flowKind:      "industry",
 		scanMode:      scanner.ModeResonance,
-		newsFilter:    kit.Input("").Placeholder("关键词过滤快讯…"),
+		scanPool:      scanner.PoolLeaders,
+		scanFundCheck: true,
+		newsFilter:    kit.Input("").Placeholder("关键词过滤快讯…").Clearable(),
 		fundCodeIn:    kit.Input("").Placeholder("公募基金代码 (如 110011)"),
 		toast:         toast,
 	}
+
+	p.fundCodeIn.OnSubmit(func(string) { p.addFundWatch() })
 
 	// Load cached sentiment snapshot immediately (zero network on startup)
 	if snap, ok, err := store.Latest(); err == nil && ok {
@@ -132,17 +139,35 @@ func NewMarketPage(
 	})
 	p.tabGroup.SetValue("快讯与情绪")
 
-	p.scanModeGrp = kit.ToggleGroup("多指标共振/九转/背离", "MASS 反转预警").OnChange(func(vals []string) {
+	p.scanModeGrp = kit.ToggleGroup("多指标共振/九转/背离", "放量趋势突破", "MASS 反转预警").OnChange(func(vals []string) {
 		if len(vals) == 0 {
 			return
 		}
-		if vals[0] == "MASS 反转预警" {
+		switch vals[0] {
+		case "MASS 反转预警":
 			p.scanMode = scanner.ModeMass
-		} else {
+		case "放量趋势突破":
+			p.scanMode = scanner.ModeBreakout
+		default:
 			p.scanMode = scanner.ModeResonance
 		}
 	})
 	p.scanModeGrp.SetValue("多指标共振/九转/背离")
+
+	p.scanPoolGrp = kit.ToggleGroup("核心龙头", "自选股", "活跃Top50").OnChange(func(vals []string) {
+		if len(vals) == 0 {
+			return
+		}
+		switch vals[0] {
+		case "自选股":
+			p.scanPool = scanner.PoolWatchlist
+		case "活跃Top50":
+			p.scanPool = scanner.PoolActiveTop
+		default:
+			p.scanPool = scanner.PoolLeaders
+		}
+	})
+	p.scanPoolGrp.SetValue("核心龙头")
 
 	p.flowKindGrp = kit.ToggleGroup("行业板块", "概念板块").OnChange(func(vals []string) {
 		if len(vals) == 0 {
@@ -235,6 +260,15 @@ func (p *MarketPage) showAlert(tone kit.Tone, title, desc string) {
 func (p *MarketPage) clearAlert() {}
 
 func (p *MarketPage) refreshNews() {
+	p.refreshNewsWithToast(true)
+}
+
+// RefreshNewsSilent silently refreshes 7x24 breaking financial news in the background.
+func (p *MarketPage) RefreshNewsSilent() {
+	p.refreshNewsWithToast(false)
+}
+
+func (p *MarketPage) refreshNewsWithToast(showErr bool) {
 	if p.newsLoading {
 		return
 	}
@@ -246,7 +280,9 @@ func (p *MarketPage) refreshNews() {
 		core.Update(func() {
 			p.newsLoading = false
 			if err != nil {
-				p.showAlert(kit.ToneDanger, "快讯加载失败", err.Error())
+				if showErr {
+					p.showAlert(kit.ToneDanger, "快讯加载失败", err.Error())
+				}
 				return
 			}
 			p.clearAlert()
@@ -350,6 +386,20 @@ func (p *MarketPage) refreshCurrent() {
 	}
 }
 
+func (p *MarketPage) addFundWatch() {
+	code := strings.TrimSpace(p.fundCodeIn.Value())
+	if code == "" || p.db == nil {
+		return
+	}
+	if err := p.db.AddFundWatch(code, "基金 "+code); err != nil {
+		p.showAlert(kit.ToneDanger, "添加基金失败", err.Error())
+		return
+	}
+	p.fundCodeIn.SetValue("")
+	p.showAlert(kit.ToneSuccess, "已添加基金自选", code)
+	p.refreshFunds()
+}
+
 func (p *MarketPage) refreshFunds() {
 	if p.db == nil {
 		return
@@ -393,12 +443,28 @@ func (p *MarketPage) runMarketScan() {
 		return
 	}
 	mode := p.scanMode
+	pool := p.scanPool
+	fundFilter := p.scanFundCheck
+	var wl []scanner.PoolItem
+	if pool == scanner.PoolWatchlist && p.db != nil {
+		if items, err := p.db.ListWatchlist(); err == nil {
+			for _, it := range items {
+				wl = append(wl, scanner.PoolItem{Symbol: it.Symbol, Name: it.Name})
+			}
+		}
+	}
 	p.scanning = true
-	p.showAlert(kit.ToneInfo, "全市场扫描中", "正在并发拉取 K 线并计算技术指标…")
+	p.showAlert(kit.ToneInfo, "全市场扫描中", "正在并发拉取 K 线、技术指标与基本面排雷…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		hits := scanner.Scan(ctx, p.marketSvc, mode)
+		hits := scanner.ScanWithOptions(ctx, p.marketSvc, scanner.ScanOptions{
+			Mode:               mode,
+			Pool:               pool,
+			Watchlist:          wl,
+			FilterFundamentals: fundFilter,
+			ActiveCount:        50,
+		})
 		core.Update(func() {
 			p.scanning = false
 			p.scanHits = hits
@@ -494,11 +560,13 @@ func (p *MarketPage) renderNewsAndSentiment(cx *el.Context) el.Element {
 		}
 		newsList.Child(el.Text(msg).TextSize(13).TextColor(theme.Muted).P(12))
 	} else {
+		matched := 0
 		for _, item := range p.newsItems {
 			it := item
 			if kw != "" && !strings.Contains(strings.ToLower(it.Title+it.Content), kw) {
 				continue
 			}
+			matched++
 			isHot := it.Level == "A" || it.Level == "B"
 			titleCol := theme.Text
 			if isHot {
@@ -510,15 +578,18 @@ func (p *MarketPage) renderNewsAndSentiment(cx *el.Context) el.Element {
 						el.Text(it.Time).TextSize(11).Mono().TextColor(theme.PrimaryText),
 						el.Text(it.Title).TextSize(13).Bold().TextColor(titleCol),
 					),
-					kit.Button("DeepSeek 解读", func() {
+					kit.Button("AI 解读", func() {
 						if p.onAskDeepSeek != nil {
-							p.onAskDeepSeek("请帮我深度解读以下财经快讯对 A 股/相关板块及个股的潜在影响，并给出关注方向与风险点：\n\n" + it.Content)
+							p.onAskDeepSeek("请聚焦以下财经快讯本身，深度解读其核心要点、对相关行业/板块的传导逻辑、关注方向与主要风险点（无需查询我的自选股列表）：\n\n" + it.Content)
 						}
 					}).Variant(kit.ButtonGhost).Size(24).Render(cx),
 				),
 				el.Text(it.Content).TextSize(12).TextColor(theme.Muted),
 			)
 			newsList.Child(card)
+		}
+		if matched == 0 && kw != "" {
+			newsList.Child(el.Text(fmt.Sprintf("未找到包含「%s」的快讯", kw)).TextSize(13).TextColor(theme.Muted).P(12))
 		}
 	}
 
@@ -635,9 +706,17 @@ func (p *MarketPage) renderLHB(cx *el.Context) el.Element {
 				el.Text(item.Name+" "+item.Code).TextSize(12).Bold(),
 				el.Text(item.Reason).TextSize(11).TextColor(theme.Muted),
 			),
-			el.Div().Items(el.End).Gap(2).Child(
-				el.Text(fmt.Sprintf("%+.2f%%", item.ChangePct)).TextSize(12).Mono().Bold().TextColor(mc.DeltaColor(item.ChangePct)),
-				el.Text(fmt.Sprintf("净买 %.0f万", item.NetBuyWan)).TextSize(11).Mono().TextColor(mc.DeltaColor(item.NetBuyWan)),
+			el.Div().Row().Items(el.Center).Gap(8).Child(
+				el.Div().Items(el.End).Gap(2).Child(
+					el.Text(fmt.Sprintf("%+.2f%%", item.ChangePct)).TextSize(12).Mono().Bold().TextColor(mc.DeltaColor(item.ChangePct)),
+					el.Text(fmt.Sprintf("净买 %.0f万", item.NetBuyWan)).TextSize(11).Mono().TextColor(mc.DeltaColor(item.NetBuyWan)),
+				),
+				kit.Button("+自选", func() {
+					if p.onAddWatch != nil {
+						p.onAddWatch(item.Code, item.Name, market.MarketCN)
+						p.showAlert(kit.ToneSuccess, "已加入自选", item.Name)
+					}
+				}).Variant(kit.ButtonGhost).Size(22).Render(cx),
 			),
 		))
 	}
@@ -659,7 +738,15 @@ func (p *MarketPage) renderLHB(cx *el.Context) el.Element {
 				el.Text(item.Name+" "+item.Code).TextSize(12).Bold(),
 				el.Text(item.Reason).TextSize(11).TextColor(theme.Muted),
 			),
-			el.Text(fmt.Sprintf("%+.2f%%", item.ChangePct)).TextSize(12).Mono().Bold().TextColor(mc.DeltaColor(item.ChangePct)),
+			el.Div().Row().Items(el.Center).Gap(8).Child(
+				el.Text(fmt.Sprintf("%+.2f%%", item.ChangePct)).TextSize(12).Mono().Bold().TextColor(mc.DeltaColor(item.ChangePct)),
+				kit.Button("+自选", func() {
+					if p.onAddWatch != nil {
+						p.onAddWatch(item.Code, item.Name, market.MarketCN)
+						p.showAlert(kit.ToneSuccess, "已加入自选", item.Name)
+					}
+				}).Variant(kit.ButtonGhost).Size(22).Render(cx),
+			),
 		))
 	}
 
@@ -677,14 +764,7 @@ func (p *MarketPage) renderETF(cx *el.Context) el.Element {
 		el.Text("场外公募基金自选估值").TextSize(14).Bold(),
 		el.Div().Row().Gap(6).Child(
 			el.Div().Grow().Child(p.fundCodeIn.Render(cx)),
-			kit.Button("添加", func() {
-				code := strings.TrimSpace(p.fundCodeIn.Value())
-				if code != "" && p.db != nil {
-					_ = p.db.AddFundWatch(code, "基金 "+code)
-					p.fundCodeIn.SetValue("")
-					p.refreshFunds()
-				}
-			}).Variant(kit.ButtonSecondary).Size(30).Render(cx),
+			kit.Button("添加", p.addFundWatch).Variant(kit.ButtonSecondary).Size(30).Render(cx),
 		),
 	)
 	fundList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
@@ -738,7 +818,7 @@ func (p *MarketPage) renderMacro(cx *el.Context) el.Element {
 		item := ev
 		polList.Child(el.Div().Px(10).Py(8).Rounded(theme.RadiusSm).Bg(theme.Bg).Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).OnClick(func() {
 			if p.onAskDeepSeek != nil {
-				p.onAskDeepSeek("请分析以下政策/宏观事件对股市的潜在影响：\n\n" + item.Title)
+				p.onAskDeepSeek("请聚焦以下政策/宏观事件本身，分析其对相关行业板块的潜在影响与风险点（无需查询我的自选股列表）：\n\n" + item.Title)
 			}
 		}).Child(
 			el.Div().Row().Items(el.Center).Gap(8).Child(
@@ -757,9 +837,23 @@ func (p *MarketPage) renderMacro(cx *el.Context) el.Element {
 func (p *MarketPage) renderScanner(cx *el.Context) el.Element {
 	mc := ui.GetMarketColors(p.cfgMgr.Get().ColorScheme)
 
-	bar := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-		p.scanModeGrp.Render(cx),
-		kit.Button("开始扫描", p.runMarketScan).Size(30).Render(cx),
+	scanBtnLbl := "开始扫描"
+	if p.scanning {
+		scanBtnLbl = "扫描中…"
+	}
+	fundBtnLbl := "基本面排雷: 开"
+	if !p.scanFundCheck {
+		fundBtnLbl = "基本面排雷: 关"
+	}
+	bar := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).Child(
+		el.Div().Row().Items(el.Center).Gap(8).Child(
+			p.scanModeGrp.Render(cx),
+			p.scanPoolGrp.Render(cx),
+		),
+		el.Div().Row().Items(el.Center).Gap(6).Child(
+			kit.Button(fundBtnLbl, func() { p.scanFundCheck = !p.scanFundCheck }).Variant(kit.ButtonGhost).Size(30).Render(cx),
+			kit.Button(scanBtnLbl, p.runMarketScan).Size(30).Render(cx),
+		),
 	)
 
 	box := el.Div().Grow().MinH(el.Dp(0)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch)
@@ -788,10 +882,25 @@ func (p *MarketPage) renderScanner(cx *el.Context) el.Element {
 					el.Text(hit.Name).TextSize(13).Bold(),
 					el.Text(market.DisplayCode(hit.Symbol)).TextSize(11).Mono().TextColor(theme.Muted),
 					el.Text(hit.Signal).TextSize(12).TextColor(col),
+					el.Text(func() string {
+						if hit.FundamentalScore > 0 {
+							if hit.RiskNote != "" {
+								return fmt.Sprintf("基本面 %d分 · %s", hit.FundamentalScore, hit.RiskNote)
+							}
+							return fmt.Sprintf("基本面 %d分", hit.FundamentalScore)
+						}
+						return ""
+					}()).TextSize(11).TextColor(theme.Muted),
 				),
 				el.Div().Row().Items(el.Center).Gap(10).Child(
 					el.Text(fmt.Sprintf("%.2f", hit.Price)).TextSize(12).Mono().Bold(),
 					el.Text(fmt.Sprintf("%+.2f%%", hit.ChangePct)).TextSize(12).Mono().TextColor(mc.DeltaColor(hit.ChangePct)),
+					kit.Button("+自选", func() {
+						if p.onAddWatch != nil {
+							p.onAddWatch(hit.Symbol, hit.Name, "")
+							p.showAlert(kit.ToneSuccess, "已加入自选", hit.Name)
+						}
+					}).Variant(kit.ButtonGhost).Size(22).Render(cx),
 				),
 			))
 		}

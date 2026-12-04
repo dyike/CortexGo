@@ -28,16 +28,18 @@ type App struct {
 	aiSvc      *ai.Service
 	monitorEng *monitor.Engine
 
-	shell     *kit.AppShellView
-	palette   *kit.CommandView
-	notifier  *kit.NotifierView
-	statusBar *kit.StatusBarView
+	shell       *kit.AppShellView
+	palette     *kit.CommandView
+	settingsDlg *kit.DialogView
+	notifier    *kit.NotifierView
+	statusBar   *kit.StatusBarView
 
 	watchlist  *views.WatchlistView
 	kline      *views.KLinePage
 	marketPage *views.MarketPage
 	agent      *views.AgentPage
 	monitorPg  *views.MonitorPage
+	tradingPg  *views.TradingPage
 	settings   *views.SettingsPage
 
 	indices []market.Quote
@@ -108,10 +110,31 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 	)
 	a.marketPage = views.NewMarketPage(cfgMgr, db, marketSvc, openKLine, a.watchlist.AddSymbol, askDeepSeek, toast)
 	a.agent = views.NewAgentPage(cfgMgr, db, a.aiSvc, func() {
-		a.shell.SetValue("settings")
+		a.OpenSettings()
 	}, toast)
 	a.monitorPg = views.NewMonitorPage(cfgMgr, db, marketSvc, a.monitorEng, openKLine, toast)
+	a.tradingPg = views.NewTradingPage(cfgMgr, db, marketSvc, openKLine, toast)
 	a.settings = views.NewSettingsPage(cfgMgr, nil, a.agent.RefreshModels, toast)
+	a.settingsDlg = kit.Dialog("").
+		Width(780).
+		Overlay(true).
+		OverlayClosable(true).
+		CloseButton(false).
+		Keyboard(true).
+		Body(el.ViewFunc(func(cx *el.Context) el.Element {
+			header := el.Div().Pb(10).Row().Items(el.Center).Justify(el.SpaceBetween).Child(
+				el.Text("偏好设置").TextSize(16).Bold().TextColor(theme.Text),
+				el.Div().W(el.Dp(28)).H(el.Dp(28)).Rounded(theme.RadiusMd).Items(el.Center).Justify(el.Center).OnClick(func() {
+					a.settingsDlg.SetValue(false)
+				}).Child(
+					kit.Icon(kit.IconClose).Size(15).Color(theme.Muted).Render(cx),
+				),
+			)
+			return el.Div().H(el.Dp(510)).Items(el.Stretch).Child(
+				header,
+				el.Div().Grow().MinH(el.Dp(0)).Items(el.Stretch).Child(a.settings.Render(cx)),
+			)
+		}))
 
 	a.monitorEng.OnSignal(func(sig storage.SignalLog) {
 		core.Update(func() {
@@ -136,11 +159,33 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 
 	a.refreshIndices()
 	go a.runMarketTicker()
+	go a.runNewsSyncTicker()
 	return a
 }
 
-// SelectPage switches the active AppShell page by ID.
+// OpenSettings opens the in-window Preferences modal overlay.
+func (a *App) OpenSettings() {
+	if a.settingsDlg != nil {
+		a.settingsDlg.SetValue(true)
+	}
+}
+
+// ToggleSettings toggles the in-window Preferences modal overlay.
+func (a *App) ToggleSettings() {
+	if a.settingsDlg != nil {
+		a.settingsDlg.SetValue(!a.settingsDlg.Value())
+	}
+}
+
+// SelectPage switches the active AppShell page by ID (or opens the in-window Settings overlay).
 func (a *App) SelectPage(id string) {
+	if id == "settings" {
+		a.OpenSettings()
+		return
+	}
+	if a.settingsDlg != nil && a.settingsDlg.Value() {
+		a.settingsDlg.SetValue(false)
+	}
 	if a.shell != nil {
 		a.shell.SetValue(id)
 	}
@@ -184,7 +229,7 @@ func (a *App) buildShell() *kit.AppShellView {
 	})
 	shell.Page(kit.AppPage{
 		ID:     "agent",
-		Title:  "DeepSeek 投研",
+		Title:  "AI 投研",
 		Icon:   kit.IconFile,
 		Fill:   true,
 		Create: func() el.View { return a.agent },
@@ -197,11 +242,18 @@ func (a *App) buildShell() *kit.AppShellView {
 		Create: func() el.View { return a.monitorPg },
 	})
 	shell.Page(kit.AppPage{
-		ID:     "settings",
-		Title:  "设置",
-		Icon:   kit.IconSettings,
-		Create: func() el.View { return a.settings },
+		ID:     "trading",
+		Title:  "模拟风控",
+		Icon:   kit.IconCheck,
+		Fill:   true,
+		Create: func() el.View { return a.tradingPg },
 	})
+
+	shell.Footer(el.ViewFunc(func(cx *el.Context) el.Element {
+		return el.Div().Px(10).Py(8).Items(el.Stretch).Child(
+			kit.Button("偏好设置", a.OpenSettings).Icon(kit.IconSettings).Variant(kit.ButtonGhost).Size(30).Render(cx),
+		)
+	}))
 
 	// Title bar header: quiet market session indicator (no heavy pill box)
 	shell.Header(el.ViewFunc(func(cx *el.Context) el.Element {
@@ -216,13 +268,19 @@ func (a *App) buildShell() *kit.AppShellView {
 		)
 	}))
 
-	// Title bar right actions: minimal search + theme toggle
+	// Title bar right actions: privacy toggle + minimal search + theme toggle
 	shell.Actions(el.ViewFunc(func(cx *el.Context) el.Element {
 		themeLabel := "亮色"
 		if a.cfgMgr.Get().Theme == "light" {
 			themeLabel = "暗色"
 		}
+		privLabel := "隐藏持仓"
+		privBtn := kit.Button(privLabel, a.TogglePrivacyMode).Variant(kit.ButtonGhost).Size(28)
+		if a.cfgMgr.Get().PrivacyMode {
+			privBtn = kit.Button("显示持仓", a.TogglePrivacyMode).Icon(kit.IconLock).Variant(kit.ButtonGhost).Size(28)
+		}
 		return el.Div().Row().Items(el.Center).Gap(6).Child(
+			privBtn.Render(cx),
 			kit.Button("搜索 ⌘K", func() { a.palette.Toggle() }).Icon(kit.IconSearch).Variant(kit.ButtonGhost).Size(28).Render(cx),
 			kit.Button(themeLabel, func() {
 				next := "light"
@@ -231,6 +289,9 @@ func (a *App) buildShell() *kit.AppShellView {
 				}
 				ui.ApplyTheme(next)
 				_ = a.cfgMgr.Update(func(c *config.Config) { c.Theme = next })
+				if a.settings != nil {
+					a.settings.SyncTheme(next)
+				}
 			}).Variant(kit.ButtonGhost).Size(28).Render(cx),
 		)
 	}))
@@ -246,9 +307,10 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 			{Title: "前往 · 自选看板", Group: "导航", Shortcut: "⌘1", Icon: kit.IconStar, Action: func() { a.shell.SetValue("watchlist") }},
 			{Title: "前往 · K线分析", Group: "导航", Shortcut: "⌘2", Icon: kit.IconCalendar, Action: func() { a.shell.SetValue("kline") }},
 			{Title: "前往 · 市场资金", Group: "导航", Shortcut: "⌘3", Icon: kit.IconInbox, Action: func() { a.shell.SetValue("market") }},
-			{Title: "前往 · DeepSeek 投研", Group: "导航", Shortcut: "⌘4", Icon: kit.IconFile, Action: func() { a.shell.SetValue("agent") }},
+			{Title: "前往 · AI 投研", Group: "导航", Shortcut: "⌘4", Icon: kit.IconFile, Action: func() { a.shell.SetValue("agent") }},
 			{Title: "前往 · 监控复盘", Group: "导航", Shortcut: "⌘5", Icon: kit.IconBell, Action: func() { a.shell.SetValue("monitor") }},
-			{Title: "前往 · 设置", Group: "导航", Shortcut: "⌘6", Icon: kit.IconSettings, Action: func() { a.shell.SetValue("settings") }},
+			{Title: "前往 · 模拟风控", Group: "导航", Shortcut: "⌘6", Icon: kit.IconCheck, Action: func() { a.shell.SetValue("trading") }},
+			{Title: "打开偏好设置", Group: "导航", Shortcut: "⌘,", Icon: kit.IconSettings, Action: a.OpenSettings},
 		}
 	}
 
@@ -278,6 +340,15 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 						Action: func() {
 							a.kline.LoadSymbol(res.Symbol, res.Name)
 							a.shell.SetValue("kline")
+						},
+					})
+					items = append(items, kit.CommandItem{
+						Title: "AI 诊股 · " + res.Name + " (" + market.DisplayCode(res.Symbol) + ")",
+						Group: "AI 投研",
+						Icon:  kit.IconFile,
+						Action: func() {
+							a.shell.SetValue("agent")
+							a.agent.DiagnoseStock(res.Symbol, res.Name)
 						},
 					})
 					if !a.watchlist.HasSymbol(res.Symbol) {
@@ -314,6 +385,30 @@ func (a *App) refreshIndices() {
 	}()
 }
 
+// TogglePrivacyMode switches masking of sensitive holdings/PnL on or off.
+func (a *App) TogglePrivacyMode() {
+	next := !a.cfgMgr.Get().PrivacyMode
+	_ = a.cfgMgr.Update(func(c *config.Config) { c.PrivacyMode = next })
+	if a.settings != nil {
+		a.settings.SyncPrivacy(next)
+	}
+}
+
+func (a *App) runNewsSyncTicker() {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.stopCh:
+			return
+		case <-ticker.C:
+			if a.marketPage != nil {
+				a.marketPage.RefreshNewsSilent()
+			}
+		}
+	}
+}
+
 func (a *App) runMarketTicker() {
 	for {
 		sec := a.cfgMgr.Get().RefreshSeconds
@@ -331,6 +426,7 @@ func (a *App) runMarketTicker() {
 				continue
 			}
 			a.watchlist.RefreshQuotes()
+			a.kline.RefreshLive()
 			a.refreshIndices()
 		}
 	}
@@ -367,12 +463,15 @@ func (a *App) Render(cx *el.Context) el.Element {
 	cx.Shortcut("mod+3", func() { a.shell.SetValue("market") })
 	cx.Shortcut("mod+4", func() { a.shell.SetValue("agent") })
 	cx.Shortcut("mod+5", func() { a.shell.SetValue("monitor") })
-	cx.Shortcut("mod+6", func() { a.shell.SetValue("settings") })
+	cx.Shortcut("mod+6", func() { a.shell.SetValue("trading") })
+	cx.Shortcut("mod+,", a.ToggleSettings)
+	cx.Shortcut("mod+shift+h", a.TogglePrivacyMode)
 
 	return el.Div().HFull().Items(el.Stretch).Child(
 		el.Div().Grow().MinH(el.Dp(0)).Items(el.Stretch).Child(a.shell.Render(cx)),
 		a.renderStatusBar(cx),
 		a.palette.Render(cx),
+		a.settingsDlg.Render(cx),
 		a.notifier.Render(cx),
 	)
 }

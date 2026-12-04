@@ -65,6 +65,43 @@ func main() {
 		return
 	}
 
+	if window.NativeApplicationMenu() {
+		_ = window.SetApplicationMenu(
+			window.MenuItem{
+				Title: "CortexGo",
+				Role:  window.MenuApplication,
+				Children: []window.MenuItem{
+					{
+						ID:       "app.settings",
+						Title:    "设置…",
+						Shortcut: "Cmd+,",
+						OnSelect: func() { application.SelectPage("settings") },
+					},
+					{Separator: true},
+					{
+						ID:       "app.quit",
+						Title:    "退出 CortexGo",
+						Shortcut: "Cmd+Q",
+						OnSelect: window.Quit,
+					},
+				},
+			},
+			window.MenuItem{
+				Title: "编辑",
+				Role:  window.MenuEdit,
+				Children: []window.MenuItem{
+					{Title: "撤销", Shortcut: "Cmd+Z", Action: window.MenuUndo},
+					{Title: "重做", Shortcut: "Shift+Cmd+Z", Action: window.MenuRedo},
+					{Separator: true},
+					{Title: "剪切", Shortcut: "Cmd+X", Action: window.MenuCut},
+					{Title: "复制", Shortcut: "Cmd+C", Action: window.MenuCopy},
+					{Title: "粘贴", Shortcut: "Cmd+V", Action: window.MenuPaste},
+					{Title: "全选", Shortcut: "Cmd+A", Action: window.MenuSelectAll},
+				},
+			},
+		)
+	}
+
 	window.Open(opts)
 	window.Main()
 }
