@@ -18,6 +18,7 @@ func TestDataAndServiceLayerDecoupledFromUI(t *testing.T) {
 		"internal/backtest",
 		"internal/config",
 		"internal/indicator",
+		"internal/livetrade",
 		"internal/market",
 		"internal/monitor",
 		"internal/notify",

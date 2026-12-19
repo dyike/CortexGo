@@ -13,6 +13,7 @@ import (
 
 	"github.com/dyike/CortexGo/internal/ai"
 	"github.com/dyike/CortexGo/internal/config"
+	"github.com/dyike/CortexGo/internal/livetrade"
 	"github.com/dyike/CortexGo/internal/market"
 	"github.com/dyike/CortexGo/internal/monitor"
 	"github.com/dyike/CortexGo/internal/storage"
@@ -27,6 +28,7 @@ type App struct {
 	marketSvc  *market.Service
 	aiSvc      *ai.Service
 	monitorEng *monitor.Engine
+	liveEng    *livetrade.Engine
 
 	shell       *kit.AppShellView
 	palette     *kit.CommandView
@@ -40,6 +42,7 @@ type App struct {
 	agent      *views.AgentPage
 	monitorPg  *views.MonitorPage
 	tradingPg  *views.TradingPage
+	livePg     *views.LiveTradePage
 	settings   *views.SettingsPage
 
 	indices []market.Quote
@@ -57,6 +60,7 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 		marketSvc:  marketSvc,
 		aiSvc:      ai.NewService(cfgMgr, db, marketSvc),
 		monitorEng: monitor.NewEngine(cfgMgr, db, marketSvc),
+		liveEng:    livetrade.NewEngine(cfgMgr, db, marketSvc),
 		notifier:   kit.Notifier().Placement(kit.NoticeBottomRight),
 		stopCh:     make(chan struct{}),
 	}
@@ -114,6 +118,7 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 	}, toast)
 	a.monitorPg = views.NewMonitorPage(cfgMgr, db, marketSvc, a.monitorEng, openKLine, toast)
 	a.tradingPg = views.NewTradingPage(cfgMgr, db, marketSvc, openKLine, toast)
+	a.livePg = views.NewLiveTradePage(cfgMgr, a.liveEng, toast)
 	a.settings = views.NewSettingsPage(cfgMgr, nil, a.agent.RefreshModels, toast)
 	a.settingsDlg = kit.Dialog("").
 		Width(780).
@@ -124,13 +129,15 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 		Body(el.ViewFunc(func(cx *el.Context) el.Element {
 			header := el.Div().Pb(10).Row().Items(el.Center).Justify(el.SpaceBetween).Child(
 				el.Text("偏好设置").TextSize(16).Bold().TextColor(theme.Text),
-				el.Div().W(el.Dp(28)).H(el.Dp(28)).Rounded(theme.RadiusMd).Items(el.Center).Justify(el.Center).OnClick(func() {
-					a.settingsDlg.SetValue(false)
-				}).Child(
-					kit.Icon(kit.IconClose).Size(15).Color(theme.Muted).Render(cx),
-				),
+				el.Div().W(el.Dp(28)).H(el.Dp(28)).Rounded(theme.RadiusMd).
+					Focusable(false).
+					Hover(func(s *el.Style) { s.Bg(theme.Highlight) }).
+					Items(el.Center).Justify(el.Center).
+					OnClick(func() { a.settingsDlg.SetValue(false) }).
+					Child(kit.Icon(kit.IconClose).Size(15).Color(theme.Muted).Render(cx)),
 			)
 			return el.Div().H(el.Dp(510)).Items(el.Stretch).Child(
+				el.Div().ID("settings-focus-anchor").Absolute().W(el.Dp(1)).H(el.Dp(1)).Focusable(true).FocusStyle(func(s *el.Style) {}),
 				header,
 				el.Div().Grow().MinH(el.Dp(0)).Items(el.Stretch).Child(a.settings.Render(cx)),
 			)
@@ -170,6 +177,14 @@ func (a *App) OpenSettings() {
 	}
 }
 
+// OpenSettingsSection opens Preferences directly on the specified section.
+func (a *App) OpenSettingsSection(section string) {
+	if a.settings != nil && section != "" {
+		a.settings.SelectSection(section)
+	}
+	a.OpenSettings()
+}
+
 // ToggleSettings toggles the in-window Preferences modal overlay.
 func (a *App) ToggleSettings() {
 	if a.settingsDlg != nil {
@@ -193,6 +208,9 @@ func (a *App) SelectPage(id string) {
 
 // Close stops background polling goroutines.
 func (a *App) Close() {
+	if a.liveEng != nil {
+		a.liveEng.Close()
+	}
 	if a.monitorEng != nil {
 		a.monitorEng.Stop()
 	}
@@ -248,10 +266,45 @@ func (a *App) buildShell() *kit.AppShellView {
 		Fill:   true,
 		Create: func() el.View { return a.tradingPg },
 	})
+	shell.Page(kit.AppPage{
+		ID:     "livetrade",
+		Title:  "AI 直播间",
+		Icon:   kit.IconStar,
+		Fill:   true,
+		Create: func() el.View { return a.livePg },
+	})
 
 	shell.Footer(el.ViewFunc(func(cx *el.Context) el.Element {
-		return el.Div().Px(10).Py(8).Items(el.Stretch).Child(
-			kit.Button("偏好设置", a.OpenSettings).Icon(kit.IconSettings).Variant(kit.ButtonGhost).Size(30).Render(cx),
+		if a.shell != nil && a.shell.Collapsed() {
+			return el.Div().Px(6).Pb(8).Gap(6).Items(el.Center).Child(
+				el.Div().W(el.Dp(28)).H(el.Dp(1)).Bg(theme.Border),
+				el.Div().W(el.Dp(34)).H(el.Dp(34)).Rounded(theme.RadiusMd).
+					Focusable(false).
+					Hover(func(s *el.Style) { s.Bg(theme.Highlight) }).
+					Items(el.Center).Justify(el.Center).OnClick(a.OpenSettings).Child(
+					kit.Icon(kit.IconSettings).Size(15).Color(theme.Muted).Render(cx),
+				),
+			)
+		}
+		return el.Div().Px(8).Pb(8).Gap(6).Items(el.Stretch).Child(
+			el.Div().H(el.Dp(1)).Mx(4).Bg(theme.Border),
+			el.Div().Px(12).Py(8).Rounded(theme.RadiusMd).
+				Focusable(false).
+				Hover(func(s *el.Style) { s.Bg(theme.Highlight) }).
+				Row().Items(el.Center).Justify(el.SpaceBetween).OnClick(a.OpenSettings).Child(
+				el.Div().Row().Items(el.Center).Gap(10).Child(
+					kit.Icon(kit.IconSettings).Size(15).Color(theme.Muted).Render(cx),
+					el.Text("偏好设置").TextSize(13).TextColor(theme.Muted),
+				),
+				el.Text("⌘,").TextSize(11).Mono().TextColor(theme.Muted),
+			),
+		)
+	}))
+
+	shell.ContentFooter(el.ViewFunc(func(cx *el.Context) el.Element {
+		return el.Div().Items(el.Stretch).Child(
+			el.Div().H(el.Dp(1)).Bg(theme.Border),
+			a.renderStatusBar(cx),
 		)
 	}))
 
@@ -310,6 +363,7 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 			{Title: "前往 · AI 投研", Group: "导航", Shortcut: "⌘4", Icon: kit.IconFile, Action: func() { a.shell.SetValue("agent") }},
 			{Title: "前往 · 监控复盘", Group: "导航", Shortcut: "⌘5", Icon: kit.IconBell, Action: func() { a.shell.SetValue("monitor") }},
 			{Title: "前往 · 模拟风控", Group: "导航", Shortcut: "⌘6", Icon: kit.IconCheck, Action: func() { a.shell.SetValue("trading") }},
+			{Title: "前往 · AI 直播间", Group: "导航", Shortcut: "⌘7", Icon: kit.IconStar, Action: func() { a.shell.SetValue("livetrade") }},
 			{Title: "打开偏好设置", Group: "导航", Shortcut: "⌘,", Icon: kit.IconSettings, Action: a.OpenSettings},
 		}
 	}
@@ -464,12 +518,12 @@ func (a *App) Render(cx *el.Context) el.Element {
 	cx.Shortcut("mod+4", func() { a.shell.SetValue("agent") })
 	cx.Shortcut("mod+5", func() { a.shell.SetValue("monitor") })
 	cx.Shortcut("mod+6", func() { a.shell.SetValue("trading") })
+	cx.Shortcut("mod+7", func() { a.shell.SetValue("livetrade") })
 	cx.Shortcut("mod+,", a.ToggleSettings)
 	cx.Shortcut("mod+shift+h", a.TogglePrivacyMode)
 
 	return el.Div().HFull().Items(el.Stretch).Child(
 		el.Div().Grow().MinH(el.Dp(0)).Items(el.Stretch).Child(a.shell.Render(cx)),
-		a.renderStatusBar(cx),
 		a.palette.Render(cx),
 		a.settingsDlg.Render(cx),
 		a.notifier.Render(cx),

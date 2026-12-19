@@ -193,7 +193,10 @@ func (d *DB) migrate() error {
 	if err := d.migrateExtended(); err != nil {
 		return err
 	}
-	return d.migratePortfolio()
+	if err := d.migratePortfolio(); err != nil {
+		return err
+	}
+	return d.migrateLiveTrade()
 }
 
 func (d *DB) seedDefaults() error {

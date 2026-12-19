@@ -5,57 +5,43 @@ import (
 	"strings"
 
 	"github.com/openmodu/modu/pkg/providers"
-	"github.com/openmodu/modu/pkg/providers/deepseek"
 	"github.com/openmodu/modu/pkg/providers/openai"
 	"github.com/openmodu/modu/pkg/types"
 
 	"github.com/dyike/CortexGo/internal/config"
 )
 
-const ProviderNameMagpie = "magpie"
+const ProviderNameResponses = "openai-responses"
 
-// RegisterProvider registers the active AI provider (Magpie gateway or DeepSeek direct)
-// in modu's global registry and returns the configured types.Model.
+// RegisterProvider registers the unified OpenAI Responses API provider (compatible with
+// OpenAI official API and local/shared Magpie gateway) in modu's global registry.
 func RegisterProvider(cfg config.Config, modelID string) (*types.Model, error) {
-	if cfg.AIProvider == config.AIProviderMagpie {
-		return registerMagpie(cfg, modelID)
-	}
-	return registerDeepSeekDirect(cfg, modelID)
-}
-
-// RegisterDeepSeek registers the active AI provider in modu's global registry.
-// Kept for backward compatibility; dispatches to Magpie when configured.
-func RegisterDeepSeek(cfg config.Config, modelID string) (*types.Model, error) {
-	return RegisterProvider(cfg, modelID)
-}
-
-func registerMagpie(cfg config.Config, modelID string) (*types.Model, error) {
-	baseURL := strings.TrimSpace(cfg.MagpieBaseURL)
+	baseURL := strings.TrimSpace(cfg.OpenAIBaseURL)
 	if baseURL == "" {
-		if info, ok := DiscoverMagpieGateway(); ok {
-			baseURL = info.BaseURL
-		} else {
-			baseURL = config.DefaultMagpieBaseURL
-		}
+		baseURL = config.DefaultOpenAIBaseURL
 	}
 	baseURL = NormalizeMagpieBaseURL(baseURL)
 
-	apiKey := strings.TrimSpace(cfg.MagpieAPIKey)
+	apiKey := strings.TrimSpace(cfg.OpenAIAPIKey)
 	if apiKey == "" {
-		// Local Magpie gateway allows unauthenticated loopback calls;
-		// supply a non-empty placeholder for OpenAI-compatible clients.
-		apiKey = "magpie-local"
+		if cfg.IsLocalGateway() {
+			// Local loopback gateways (e.g. Magpie) allow unauthenticated calls;
+			// supply a non-empty placeholder for OpenAI clients.
+			apiKey = "local-gateway"
+		} else {
+			return nil, fmt.Errorf("请先在「偏好设置 → AI 模型 (Responses)」配置 Base URL 与 API Key")
+		}
 	}
 
 	if modelID == "" {
 		modelID = strings.TrimSpace(cfg.FastModel)
 	}
 	if modelID == "" {
-		modelID = config.DefaultMagpieFastModel
+		modelID = config.DefaultFastModel
 	}
 
-	providers.Register(openai.New(
-		ProviderNameMagpie,
+	providers.Register(openai.NewResponses(
+		ProviderNameResponses,
 		openai.WithBaseURL(baseURL),
 		openai.WithAPIKey(apiKey),
 	))
@@ -63,41 +49,13 @@ func registerMagpie(cfg config.Config, modelID string) (*types.Model, error) {
 	return &types.Model{
 		ID:         modelID,
 		Name:       modelID,
-		ProviderID: ProviderNameMagpie,
+		ProviderID: ProviderNameResponses,
 	}, nil
 }
 
-func registerDeepSeekDirect(cfg config.Config, modelID string) (*types.Model, error) {
-	apiKey := strings.TrimSpace(cfg.DeepSeekAPIKey)
-	if apiKey == "" {
-		return nil, fmt.Errorf("请先在「设置」页面配置 DeepSeek API Key，或切换为 Magpie 网关")
-	}
-	baseURL := strings.TrimSpace(cfg.DeepSeekBaseURL)
-	if baseURL == "" {
-		baseURL = config.DefaultDeepSeekBaseURL
-	}
-	if modelID == "" {
-		modelID = cfg.FastModel
-	}
-	if modelID == "" {
-		modelID = config.DefaultFastModel
-	}
-
-	if baseURL == config.DefaultDeepSeekBaseURL {
-		providers.Register(deepseek.New(apiKey))
-	} else {
-		providers.Register(openai.New(
-			providers.ProviderNameDeepSeek,
-			openai.WithBaseURL(baseURL),
-			openai.WithAPIKey(apiKey),
-		))
-	}
-
-	return &types.Model{
-		ID:         modelID,
-		Name:       modelID,
-		ProviderID: providers.ProviderNameDeepSeek,
-	}, nil
+// RegisterDeepSeek is kept as a thin alias to RegisterProvider for backward compatibility.
+func RegisterDeepSeek(cfg config.Config, modelID string) (*types.Model, error) {
+	return RegisterProvider(cfg, modelID)
 }
 
 const SystemPromptReAct = `你是 CortexGo 的专业中文证券投研助手。

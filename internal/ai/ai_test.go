@@ -19,36 +19,35 @@ import (
 
 func TestRegisterDeepSeekRequiresKey(t *testing.T) {
 	cfg := config.Default()
-	if _, err := RegisterDeepSeek(cfg, ""); err == nil {
-		t.Fatalf("expected error when API key is empty")
+	if _, err := RegisterProvider(cfg, ""); err == nil {
+		t.Fatalf("expected error when remote API key is empty")
 	}
 
-	cfg.DeepSeekAPIKey = "sk-test-dummy"
-	m, err := RegisterDeepSeek(cfg, "")
+	cfg.OpenAIAPIKey = "sk-test-dummy"
+	m, err := RegisterProvider(cfg, "")
 	if err != nil {
-		t.Fatalf("RegisterDeepSeek: %v", err)
+		t.Fatalf("RegisterProvider: %v", err)
 	}
-	if m.ID != config.DefaultFastModel || m.ProviderID != "deepseek" {
+	if m.ID != config.DefaultFastModel || m.ProviderID != ProviderNameResponses {
 		t.Fatalf("unexpected model: %+v", m)
 	}
 }
 
 func TestRegisterMagpieAllowsNoKey(t *testing.T) {
 	cfg := config.Default()
-	cfg.AIProvider = config.AIProviderMagpie
-	cfg.MagpieBaseURL = "http://127.0.0.1:3425/v1"
-	cfg.MagpieAPIKey = ""
+	cfg.OpenAIBaseURL = "http://127.0.0.1:3425/v1"
+	cfg.OpenAIAPIKey = ""
 	cfg.FastModel = "group/smart-split"
 
 	if !cfg.IsAIConfigured() {
-		t.Fatalf("expected Magpie config without key to report IsAIConfigured() == true")
+		t.Fatalf("expected local Magpie Responses config without key to report IsAIConfigured() == true")
 	}
 
 	m, err := RegisterProvider(cfg, "")
 	if err != nil {
 		t.Fatalf("RegisterProvider(magpie): %v", err)
 	}
-	if m.ID != "group/smart-split" || m.ProviderID != ProviderNameMagpie {
+	if m.ID != "group/smart-split" || m.ProviderID != ProviderNameResponses {
 		t.Fatalf("unexpected model: %+v", m)
 	}
 }
@@ -172,9 +171,8 @@ func TestLiveMagpieGateway(t *testing.T) {
 	t.Logf("Discovered Magpie %s (%s) with %d models", info.Version, info.BaseURL, len(models))
 
 	cfg := config.Default()
-	cfg.AIProvider = config.AIProviderMagpie
-	cfg.MagpieBaseURL = info.BaseURL
-	cfg.FastModel = config.DefaultMagpieFastModel
+	cfg.OpenAIBaseURL = info.BaseURL
+	cfg.FastModel = models[0].ID
 	model, err := RegisterProvider(cfg, cfg.FastModel)
 	if err != nil {
 		t.Fatalf("RegisterProvider: %v", err)

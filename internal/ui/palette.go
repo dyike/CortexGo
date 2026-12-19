@@ -78,36 +78,37 @@ func (m MarketColors) DeltaBg(delta float64) color.NRGBA {
 // inspired by modern native macOS workspaces (Claude Desktop / Linear / Herdr):
 // neutral surfaces, hairline dividers, and calm non-garish highlights.
 func RegisterThemes() {
+	InitFonts()
 	dark := theme.Dark()
-	dark.Bg = theme.RGB(0x141416)
-	dark.Surface = theme.RGB(0x1B1B1E)
-	dark.Subtle = theme.RGB(0x26262A)
-	dark.SubtleHover = theme.RGB(0x303036)
-	dark.Border = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x12}
-	dark.Outline = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x16}
+	dark.Bg = theme.RGB(0x111215)
+	dark.Surface = theme.RGB(0x181A1F)
+	dark.Subtle = theme.RGB(0x23262E)
+	dark.SubtleHover = theme.RGB(0x2D313B)
+	dark.Border = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x14}
+	dark.Outline = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x1C}
 	dark.Frameless = false
-	dark.Text = theme.RGB(0xECECEF)
-	dark.Muted = theme.RGB(0x84848D)
+	dark.Text = theme.RGB(0xECEEF2)
+	dark.Muted = theme.RGB(0x888E9A)
 	dark.Primary = theme.RGB(0x4F8EF7)
 	dark.PrimaryHover = theme.RGB(0x3B7CE6)
 	dark.PrimaryText = theme.RGB(0x7AB3FF)
-	dark.Highlight = color.NRGBA{R: 0x4F, G: 0x8E, B: 0xF7, A: 0x38}
+	dark.Highlight = color.NRGBA{R: 0x4F, G: 0x8E, B: 0xF7, A: 0x34}
 	theme.Register("cortex-dark", dark)
 
 	light := theme.Light()
-	light.Bg = theme.RGB(0xFAFAFB)
+	light.Bg = theme.RGB(0xF1F2F6)
 	light.Surface = theme.RGB(0xFFFFFF)
-	light.Subtle = theme.RGB(0xF1F1F4)
-	light.SubtleHover = theme.RGB(0xE7E7EC)
-	light.Border = color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0x10}
-	light.Outline = color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0x16}
+	light.Subtle = theme.RGB(0xE6E8EE)
+	light.SubtleHover = theme.RGB(0xDCDFE7)
+	light.Border = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0x1A}
+	light.Outline = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0x24}
 	light.Frameless = false
-	light.Text = theme.RGB(0x18181B)
-	light.Muted = theme.RGB(0x71717A)
+	light.Text = theme.RGB(0x111827)
+	light.Muted = theme.RGB(0x64748B)
 	light.Primary = theme.RGB(0x2563EB)
 	light.PrimaryHover = theme.RGB(0x1D4ED8)
 	light.PrimaryText = theme.RGB(0x1D4ED8)
-	light.Highlight = color.NRGBA{R: 0x25, G: 0x63, B: 0xEB, A: 0x22}
+	light.Highlight = color.NRGBA{R: 0x25, G: 0x63, B: 0xEB, A: 0x1E}
 	theme.Register("cortex-light", light)
 }
 

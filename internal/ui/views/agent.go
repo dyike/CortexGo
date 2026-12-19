@@ -404,7 +404,7 @@ func (p *AgentPage) RefreshModels() {
 	}
 	p.modelSelect.SetValue(p.modelID)
 
-	if cfg.AIProvider != config.AIProviderMagpie {
+	if !cfg.IsAIConfigured() {
 		return
 	}
 	go func(baseURL, apiKey, fastModel, deepModel string) {
@@ -429,7 +429,7 @@ func (p *AgentPage) RefreshModels() {
 				p.modelSelect.SetValue(p.modelID)
 			}
 		})
-	}(cfg.MagpieBaseURL, cfg.MagpieAPIKey, cfg.FastModel, cfg.DeepModel)
+	}(cfg.OpenAIBaseURL, cfg.OpenAIAPIKey, cfg.FastModel, cfg.DeepModel)
 }
 
 func (p *AgentPage) reloadMeta() {
@@ -590,7 +590,7 @@ func (p *AgentPage) sendPrompt(text string) {
 		return
 	}
 	if !p.cfgMgr.Get().IsAIConfigured() {
-		emitToast(p.toast, kit.ToneDanger, "未配置 AI 模型", "请先前往「设置」页面配置 Magpie 网关或 DeepSeek API Key")
+		emitToast(p.toast, kit.ToneDanger, "未配置 AI 模型", "请先前往「偏好设置 → AI 模型 (Responses)」配置 Base URL 与 API Key")
 		return
 	}
 

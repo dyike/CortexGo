@@ -18,6 +18,7 @@ import (
 
 func main() {
 	screenshot := flag.String("screenshot", "", "render a headless screenshot PNG and exit")
+	startPage := flag.String("page", "", "optional initial page ID to open")
 	configPath := flag.String("config", "", "optional path to config.json")
 	flag.Parse()
 
@@ -35,6 +36,9 @@ func main() {
 	marketSvc := market.NewService()
 	application := app.New(cfgMgr, db, marketSvc)
 	defer application.Close()
+	if *startPage != "" {
+		application.SelectPage(*startPage)
+	}
 
 	opts := window.Options{
 		Title:               "CortexGo · DeepSeek AI 股票投研终端",

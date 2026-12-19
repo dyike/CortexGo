@@ -18,43 +18,45 @@ import (
 	"github.com/dyike/CortexGo/internal/ui"
 )
 
-const (
-	providerLabelDeepSeek = "DeepSeek 直连"
-	providerLabelMagpie   = "Magpie 网关"
-)
-
-// SettingsPage implements a unified, cohesive in-window Preferences panel
-// with consistent rounded geometry, recessed groups, and instant persistence.
+// SettingsPage implements a clean, unified in-window Preferences panel
+// using a single OpenAI Responses API configuration for both AI Research and Live Trading.
 type SettingsPage struct {
 	cfgMgr         *config.Manager
 	onThemeChange  func(mode string)
 	onConfigChange func()
 
-	activeSection string // "general" | "ai" | "bot" | "about"
+	activeSection string // "general" | "ai" | "livetrade" | "bot" | "about"
 
-	providerSelect *kit.SelectView
-	apiKeyInput    *kit.InputView
-	baseURLInput   *kit.InputView
-	magpieURLIn    *kit.InputView
-	magpieKeyIn    *kit.InputView
-	magpiePickSel  *kit.SelectView
-	magpieStatus   string
-	magpieModels   []ai.MagpieModel
+	// Unified OpenAI Responses API settings (works with OpenAI official & Magpie gateway)
+	baseURLIn    *kit.InputView
+	apiKeyIn     *kit.InputView
+	modelPickSel *kit.SelectView
+	modelsStatus string
+	models       []ai.MagpieModel
+	fastModelIn  *kit.InputView
+	deepModelIn  *kit.InputView
+	maxTokensIn  *kit.InputView
 
-	fastModelIn *kit.InputView
-	deepModelIn *kit.InputView
-	maxTokensIn *kit.InputView
-	refreshIn   *kit.InputView
-
+	// General UI & market settings
+	refreshIn     *kit.InputView
 	themeSelect   *kit.SelectView
 	schemeSelect  *kit.SelectView
 	notifySwitch  *kit.SwitchView
 	privacySwitch *kit.SwitchView
 
+	// Webhooks
 	feishuURLIn *kit.InputView
 	feishuSecIn *kit.InputView
 	dingURLIn   *kit.InputView
 	dingSecIn   *kit.InputView
+
+	// Broker & Market Data (Longbridge OpenAPI + core paper trading params)
+	lbAppKeyIn      *kit.InputView
+	lbAppSecretIn   *kit.InputView
+	lbAccessTokenIn *kit.InputView
+	liveInitCashIn  *kit.InputView
+	liveIntervalIn  *kit.InputView
+	liveMaxPosIn    *kit.InputView
 
 	toast ToastFunc
 }
@@ -63,51 +65,46 @@ type SettingsPage struct {
 func NewSettingsPage(cfgMgr *config.Manager, onThemeChange func(mode string), onConfigChange func(), toast ToastFunc) *SettingsPage {
 	cfg := cfgMgr.Get()
 	s := &SettingsPage{
-		cfgMgr:         cfgMgr,
-		onThemeChange:  onThemeChange,
-		onConfigChange: onConfigChange,
-		activeSection:  "general",
-		providerSelect: kit.Select("", providerLabelMagpie, providerLabelDeepSeek),
-		apiKeyInput:    kit.Input("").Placeholder("sk-...").Password(),
-		baseURLInput:   kit.Input("").Placeholder(config.DefaultDeepSeekBaseURL),
-		magpieURLIn:    kit.Input("").Placeholder(config.DefaultMagpieBaseURL),
-		magpieKeyIn:    kit.Input("").Placeholder("本机留空，共享网关填 key").Password(),
-		magpiePickSel:  kit.Select("选择模型").Searchable(),
-		fastModelIn:    kit.Input("").Placeholder(config.DefaultFastModel),
-		deepModelIn:    kit.Input("").Placeholder(config.DefaultDeepModel),
-		maxTokensIn:    kit.Input("").Placeholder("8192"),
-		refreshIn:      kit.Input("").Placeholder("5"),
-		themeSelect:    kit.Select("", "暗色终端", "亮色洁净"),
-		schemeSelect:   kit.Select("", "红涨绿跌 (A股)", "绿涨红跌 (港美)"),
-		notifySwitch:   kit.Switch("", cfg.NotifyEnabled),
-		privacySwitch:  kit.Switch("", cfg.PrivacyMode),
-		feishuURLIn:    kit.Input("").Placeholder("https://open.feishu.cn/open-apis/bot/v2/hook/..."),
-		feishuSecIn:    kit.Input("").Placeholder("留空则不签名").Password(),
-		dingURLIn:      kit.Input("").Placeholder("https://oapi.dingtalk.com/robot/send?access_token=..."),
-		dingSecIn:      kit.Input("").Placeholder("SEC...").Password(),
-		toast:          toast,
+		cfgMgr:          cfgMgr,
+		onThemeChange:   onThemeChange,
+		onConfigChange:  onConfigChange,
+		activeSection:   "general",
+		baseURLIn:       kit.Input("").Placeholder(config.DefaultOpenAIBaseURL),
+		apiKeyIn:        kit.Input("").Placeholder("sk-...（本机 Magpie 网关可留空）").Password(),
+		modelPickSel:    kit.Select("选择模型").Searchable(),
+		fastModelIn:     kit.Input("").Placeholder(config.DefaultFastModel),
+		deepModelIn:     kit.Input("").Placeholder(config.DefaultDeepModel),
+		maxTokensIn:     kit.Input("").Placeholder("8192"),
+		refreshIn:       kit.Input("").Placeholder("5"),
+		themeSelect:     kit.Select("", "暗色终端", "亮色洁净"),
+		schemeSelect:    kit.Select("", "红涨绿跌 (A股)", "绿涨红跌 (港美)"),
+		notifySwitch:    kit.Switch("", cfg.NotifyEnabled),
+		privacySwitch:   kit.Switch("", cfg.PrivacyMode),
+		feishuURLIn:     kit.Input("").Placeholder("https://open.feishu.cn/open-apis/bot/v2/hook/..."),
+		feishuSecIn:     kit.Input("").Placeholder("留空则不签名").Password(),
+		dingURLIn:       kit.Input("").Placeholder("https://oapi.dingtalk.com/robot/send?access_token=..."),
+		dingSecIn:       kit.Input("").Placeholder("SEC...").Password(),
+		lbAppKeyIn:      kit.Input("").Placeholder("LONGPORT_APP_KEY"),
+		lbAppSecretIn:   kit.Input("").Placeholder("LONGPORT_APP_SECRET").Password(),
+		lbAccessTokenIn: kit.Input("").Placeholder("LONGPORT_ACCESS_TOKEN").Password(),
+		liveInitCashIn:  kit.Input("").Placeholder("100"),
+		liveIntervalIn:  kit.Input("").Placeholder("5"),
+		liveMaxPosIn:    kit.Input("").Placeholder("35"),
+		toast:           toast,
 	}
 
 	s.syncFromConfig(cfg)
 	s.bindInstantPersistence()
 
-	if cfg.AIProvider == config.AIProviderMagpie {
-		s.fetchMagpieModelsSilent()
+	if cfg.IsLocalGateway() {
+		s.fetchModelsWithToast(false)
 	}
-
 	return s
 }
 
 func (s *SettingsPage) syncFromConfig(cfg config.Config) {
-	if cfg.AIProvider == config.AIProviderMagpie {
-		s.providerSelect.SetValue(providerLabelMagpie)
-	} else {
-		s.providerSelect.SetValue(providerLabelDeepSeek)
-	}
-	s.apiKeyInput.SetValue(cfg.DeepSeekAPIKey)
-	s.baseURLInput.SetValue(cfg.DeepSeekBaseURL)
-	s.magpieURLIn.SetValue(cfg.MagpieBaseURL)
-	s.magpieKeyIn.SetValue(cfg.MagpieAPIKey)
+	s.baseURLIn.SetValue(cfg.OpenAIBaseURL)
+	s.apiKeyIn.SetValue(cfg.OpenAIAPIKey)
 	s.fastModelIn.SetValue(cfg.FastModel)
 	s.deepModelIn.SetValue(cfg.DeepModel)
 	s.maxTokensIn.SetValue(strconv.Itoa(cfg.MaxTokens))
@@ -116,6 +113,12 @@ func (s *SettingsPage) syncFromConfig(cfg config.Config) {
 	s.feishuSecIn.SetValue(cfg.FeishuSecret)
 	s.dingURLIn.SetValue(cfg.DingTalkWebhook)
 	s.dingSecIn.SetValue(cfg.DingTalkSecret)
+	s.lbAppKeyIn.SetValue(cfg.LongbridgeAppKey)
+	s.lbAppSecretIn.SetValue(cfg.LongbridgeAppSecret)
+	s.lbAccessTokenIn.SetValue(cfg.LongbridgeAccessToken)
+	s.liveInitCashIn.SetValue(fmt.Sprintf("%.0f", cfg.LiveInitialCash))
+	s.liveIntervalIn.SetValue(strconv.Itoa(cfg.LiveIntervalMinutes))
+	s.liveMaxPosIn.SetValue(fmt.Sprintf("%.0f", cfg.LiveMaxPositionPct))
 	s.notifySwitch.SetValue(cfg.NotifyEnabled)
 	s.privacySwitch.SetValue(cfg.PrivacyMode)
 
@@ -129,38 +132,15 @@ func (s *SettingsPage) syncFromConfig(cfg config.Config) {
 	} else {
 		s.schemeSelect.SetValue("红涨绿跌 (A股)")
 	}
+	if s.modelsStatus == "" {
+		s.modelsStatus = "支持 OpenAI 官方或本机 Magpie 网关（统一 /v1/responses 协议）"
+	}
 }
 
 func (s *SettingsPage) bindInstantPersistence() {
-	s.providerSelect.OnChange(func(v string) {
-		if v == providerLabelMagpie {
-			if strings.TrimSpace(s.magpieURLIn.Value()) == "" {
-				if info, ok := ai.DiscoverMagpieGateway(); ok {
-					s.magpieURLIn.SetValue(info.BaseURL)
-				} else {
-					s.magpieURLIn.SetValue(config.DefaultMagpieBaseURL)
-				}
-			}
-			if strings.TrimSpace(s.fastModelIn.Value()) == config.DefaultFastModel {
-				s.fastModelIn.SetValue(config.DefaultMagpieFastModel)
-			}
-			if strings.TrimSpace(s.deepModelIn.Value()) == config.DefaultDeepModel {
-				s.deepModelIn.SetValue(config.DefaultMagpieDeepModel)
-			}
-		} else {
-			if strings.TrimSpace(s.fastModelIn.Value()) == config.DefaultMagpieFastModel {
-				s.fastModelIn.SetValue(config.DefaultFastModel)
-			}
-			if strings.TrimSpace(s.deepModelIn.Value()) == config.DefaultMagpieDeepModel {
-				s.deepModelIn.SetValue(config.DefaultDeepModel)
-			}
-		}
-		s.persistSilent(true)
-	})
-
-	s.themeSelect.OnChange(func(v string) {
+	s.themeSelect.OnChange(func(val string) {
 		mode := "dark"
-		if v == "亮色洁净" {
+		if val == "亮色洁净" {
 			mode = "light"
 		}
 		ui.ApplyTheme(mode)
@@ -170,9 +150,9 @@ func (s *SettingsPage) bindInstantPersistence() {
 		}
 	})
 
-	s.schemeSelect.OnChange(func(v string) {
+	s.schemeSelect.OnChange(func(val string) {
 		scheme := "cn"
-		if strings.HasPrefix(v, "绿涨") {
+		if val == "绿涨红跌 (港美)" {
 			scheme = "us"
 		}
 		_ = s.cfgMgr.Update(func(c *config.Config) { c.ColorScheme = scheme })
@@ -190,10 +170,8 @@ func (s *SettingsPage) bindInstantPersistence() {
 		in.OnChange(func(string) { s.persistSilent(notifyAI) })
 		in.OnSubmit(func(string) { s.persistSilent(notifyAI) })
 	}
-	bindInput(s.apiKeyInput, true)
-	bindInput(s.baseURLInput, true)
-	bindInput(s.magpieURLIn, true)
-	bindInput(s.magpieKeyIn, true)
+	bindInput(s.baseURLIn, true)
+	bindInput(s.apiKeyIn, true)
 	bindInput(s.fastModelIn, true)
 	bindInput(s.deepModelIn, true)
 	bindInput(s.maxTokensIn, false)
@@ -202,6 +180,20 @@ func (s *SettingsPage) bindInstantPersistence() {
 	bindInput(s.feishuSecIn, false)
 	bindInput(s.dingURLIn, false)
 	bindInput(s.dingSecIn, false)
+	bindInput(s.lbAppKeyIn, false)
+	bindInput(s.lbAppSecretIn, false)
+	bindInput(s.lbAccessTokenIn, false)
+	bindInput(s.liveInitCashIn, false)
+	bindInput(s.liveIntervalIn, false)
+	bindInput(s.liveMaxPosIn, false)
+}
+
+// SelectSection switches the active Preferences sidebar section.
+func (s *SettingsPage) SelectSection(section string) {
+	switch section {
+	case "general", "ai", "livetrade", "bot", "about":
+		s.activeSection = section
+	}
 }
 
 // SyncTheme updates the settings dropdown when the theme is toggled from the title bar.
@@ -218,41 +210,32 @@ func (s *SettingsPage) SyncPrivacy(on bool) {
 	s.privacySwitch.SetValue(on)
 }
 
-func (s *SettingsPage) isMagpieSelected() bool {
-	return s.providerSelect.Value() == providerLabelMagpie
-}
-
 func (s *SettingsPage) detectMagpie() {
 	info, ok := ai.DiscoverMagpieGateway()
 	if !ok {
-		s.magpieStatus = "未检测到本地 Magpie (gateway.json)，将使用当前网关地址测试"
-		s.fetchMagpieModels()
+		s.baseURLIn.SetValue(config.DefaultMagpieBaseURL)
+		s.persistSilent(true)
+		s.modelsStatus = "未检测到 gateway.json，已填入默认本机地址 " + config.DefaultMagpieBaseURL
+		s.fetchModelsWithToast(true)
 		return
 	}
-	s.magpieURLIn.SetValue(info.BaseURL)
+	s.baseURLIn.SetValue(info.BaseURL)
 	s.persistSilent(true)
 	ver := info.Version
 	if ver != "" {
 		ver = " v" + ver
 	}
-	s.magpieStatus = fmt.Sprintf("检测到本地 Magpie%s (%s)，正在拉取模型…", ver, info.Addr)
-	s.fetchMagpieModels()
+	s.modelsStatus = fmt.Sprintf("检测到本机 Magpie%s (%s)，正在拉取模型…", ver, info.Addr)
+	s.fetchModelsWithToast(true)
 }
 
-func (s *SettingsPage) fetchMagpieModels() {
-	s.fetchMagpieModelsWithToast(true)
-}
-
-func (s *SettingsPage) fetchMagpieModelsSilent() {
-	s.fetchMagpieModelsWithToast(false)
-}
-
-func (s *SettingsPage) fetchMagpieModelsWithToast(notifyUser bool) {
-	baseURL := ai.NormalizeMagpieBaseURL(s.magpieURLIn.Value())
-	apiKey := strings.TrimSpace(s.magpieKeyIn.Value())
-	s.magpieURLIn.SetValue(baseURL)
+func (s *SettingsPage) fetchModelsWithToast(notifyUser bool) {
+	baseURL := ai.NormalizeMagpieBaseURL(s.baseURLIn.Value())
+	apiKey := strings.TrimSpace(s.apiKeyIn.Value())
+	s.baseURLIn.SetValue(baseURL)
+	s.persistSilent(true)
 	if notifyUser {
-		s.magpieStatus = "正在连接 Magpie 拉取模型列表…"
+		s.modelsStatus = "正在拉取可用模型列表…"
 	}
 
 	go func() {
@@ -261,26 +244,26 @@ func (s *SettingsPage) fetchMagpieModelsWithToast(notifyUser bool) {
 		models, err := ai.FetchMagpieModels(ctx, baseURL, apiKey)
 		core.Update(func() {
 			if err != nil {
-				s.magpieStatus = "连接失败: " + err.Error()
+				s.modelsStatus = "拉取失败: " + err.Error()
 				if notifyUser {
-					emitToast(s.toast, kit.ToneDanger, "Magpie 连接失败", err.Error())
+					emitToast(s.toast, kit.ToneDanger, "拉取模型失败", err.Error())
 				}
 				return
 			}
-			s.magpieModels = models
+			s.models = models
 			ids := make([]string, 0, len(models))
 			for _, m := range models {
 				if m.ID != "" {
 					ids = append(ids, m.ID)
 				}
 			}
-			s.magpiePickSel.SetOptions(ids...)
-			if len(ids) > 0 && s.magpiePickSel.Value() == "" {
-				s.magpiePickSel.SetValue(ids[0])
+			s.modelPickSel.SetOptions(ids...)
+			if len(ids) > 0 && s.modelPickSel.Value() == "" {
+				s.modelPickSel.SetValue(ids[0])
 			}
-			s.magpieStatus = fmt.Sprintf("已连接 Magpie (%s) · 共 %d 个可用模型", baseURL, len(ids))
+			s.modelsStatus = fmt.Sprintf("已连接 (%s) · 共 %d 个可用模型", baseURL, len(ids))
 			if notifyUser {
-				emitToast(s.toast, kit.ToneSuccess, "Magpie 已连接", fmt.Sprintf("成功拉取 %d 个模型", len(ids)))
+				emitToast(s.toast, kit.ToneSuccess, "已拉取模型列表", fmt.Sprintf("共发现 %d 个模型", len(ids)))
 			}
 		})
 	}()
@@ -296,17 +279,9 @@ func (s *SettingsPage) persistSilent(notifyAI bool) {
 		refreshSec = 5
 	}
 
-	provider := config.AIProviderDeepSeek
-	if s.isMagpieSelected() {
-		provider = config.AIProviderMagpie
-	}
-
 	_ = s.cfgMgr.Update(func(c *config.Config) {
-		c.AIProvider = provider
-		c.DeepSeekAPIKey = strings.TrimSpace(s.apiKeyInput.Value())
-		c.DeepSeekBaseURL = strings.TrimSpace(s.baseURLInput.Value())
-		c.MagpieBaseURL = ai.NormalizeMagpieBaseURL(s.magpieURLIn.Value())
-		c.MagpieAPIKey = strings.TrimSpace(s.magpieKeyIn.Value())
+		c.OpenAIBaseURL = strings.TrimSpace(s.baseURLIn.Value())
+		c.OpenAIAPIKey = strings.TrimSpace(s.apiKeyIn.Value())
 		c.FastModel = strings.TrimSpace(s.fastModelIn.Value())
 		c.DeepModel = strings.TrimSpace(s.deepModelIn.Value())
 		c.MaxTokens = maxTok
@@ -315,6 +290,18 @@ func (s *SettingsPage) persistSilent(notifyAI bool) {
 		c.FeishuSecret = strings.TrimSpace(s.feishuSecIn.Value())
 		c.DingTalkWebhook = strings.TrimSpace(s.dingURLIn.Value())
 		c.DingTalkSecret = strings.TrimSpace(s.dingSecIn.Value())
+		c.LongbridgeAppKey = strings.TrimSpace(s.lbAppKeyIn.Value())
+		c.LongbridgeAppSecret = strings.TrimSpace(s.lbAppSecretIn.Value())
+		c.LongbridgeAccessToken = strings.TrimSpace(s.lbAccessTokenIn.Value())
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s.liveInitCashIn.Value()), 64); err == nil && v > 0 {
+			c.LiveInitialCash = v
+		}
+		if v, err := strconv.Atoi(strings.TrimSpace(s.liveIntervalIn.Value())); err == nil && v >= 1 {
+			c.LiveIntervalMinutes = v
+		}
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s.liveMaxPosIn.Value()), 64); err == nil && v > 0 && v <= 100 {
+			c.LiveMaxPositionPct = v
+		}
 	})
 	if notifyAI && s.onConfigChange != nil {
 		s.onConfigChange()
@@ -351,12 +338,13 @@ func (s *SettingsPage) Render(cx *el.Context) el.Element {
 		icon  kit.IconName
 	}{
 		{"general", "通用与外观", kit.IconSettings},
-		{"ai", "AI 模型与网关", kit.IconFile},
+		{"ai", "AI 模型 (Responses)", kit.IconFile},
+		{"livetrade", "券商与行情", kit.IconCheck},
 		{"bot", "推送机器人", kit.IconBell},
 		{"about", "数据与关于", kit.IconInbox},
 	}
 
-	nav := el.Div().W(el.Dp(164)).P(8).Gap(4).Rounded(theme.RadiusMd).Bg(theme.Bg).Items(el.Stretch)
+	nav := el.Div().W(el.Dp(172)).P(8).Gap(4).Rounded(theme.RadiusMd).Bg(theme.Bg).Items(el.Stretch)
 	for _, item := range navItems {
 		it := item
 		active := s.activeSection == it.id
@@ -368,18 +356,24 @@ func (s *SettingsPage) Render(cx *el.Context) el.Element {
 			fg = theme.PrimaryText
 			iconCol = theme.PrimaryText
 		}
-		nav.Child(el.Div().Px(10).Py(8).Rounded(theme.RadiusMd).Bg(bg).Row().Items(el.Center).Gap(8).OnClick(func() {
+		itemEl := el.Div().Px(10).Py(8).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).Row().Items(el.Center).Gap(8).OnClick(func() {
 			s.activeSection = it.id
 		}).Child(
 			kit.Icon(it.icon).Size(15).Color(iconCol).Render(cx),
 			el.Text(it.label).TextSize(13).Bold().TextColor(fg),
-		))
+		)
+		if !active {
+			itemEl.Hover(func(st *el.Style) { st.Bg(theme.Surface) })
+		}
+		nav.Child(itemEl)
 	}
 
 	var pane el.Element
 	switch s.activeSection {
 	case "ai":
 		pane = s.renderAISection(cx)
+	case "livetrade":
+		pane = s.renderLiveTradeSection(cx)
 	case "bot":
 		pane = s.renderBotSection(cx)
 	case "about":
@@ -437,58 +431,74 @@ func (s *SettingsPage) renderGeneralSection(cx *el.Context) el.Element {
 }
 
 func (s *SettingsPage) renderAISection(cx *el.Context) el.Element {
-	var connRows []el.Element
-	connRows = append(connRows, settingRow("AI 服务提供方", "本地/共享 Magpie 网关或直连 DeepSeek 官方 API",
-		el.Div().W(el.Dp(176)).Child(s.providerSelect.Render(cx))))
-
-	if s.isMagpieSelected() {
-		connRows = append(connRows,
-			settingRow("Magpie 网关地址", "本机默认 127.0.0.1:3425/v1",
-				el.Div().W(el.Dp(240)).Child(s.magpieURLIn.Render(cx))),
-			settingRow("Gateway Key", "本机免密可留空，共享网关填写密钥",
-				el.Div().W(el.Dp(240)).Child(s.magpieKeyIn.Render(cx))),
-			settingRow("网关检测与模型拉取", s.magpieStatus,
-				el.Div().Row().Items(el.Center).Gap(6).Child(
-					kit.Button("自动检测", s.detectMagpie).Variant(kit.ButtonSecondary).Size(28).Render(cx),
-					kit.Button("拉取模型", s.fetchMagpieModels).Variant(kit.ButtonGhost).Size(28).Render(cx),
-				)),
-		)
-		if len(s.magpieModels) > 0 {
-			connRows = append(connRows, settingRow("快捷应用模型", "从已拉取列表一键设为快速/深度模型",
-				el.Div().Row().Items(el.Center).Gap(6).Child(
-					el.Div().W(el.Dp(160)).Child(s.magpiePickSel.Render(cx)),
-					kit.Button("快问", func() {
-						if v := strings.TrimSpace(s.magpiePickSel.Value()); v != "" {
-							s.fastModelIn.SetValue(v)
-							s.persistSilent(true)
-						}
-					}).Variant(kit.ButtonSecondary).Size(26).Render(cx),
-					kit.Button("深度", func() {
-						if v := strings.TrimSpace(s.magpiePickSel.Value()); v != "" {
-							s.deepModelIn.SetValue(v)
-							s.persistSilent(true)
-						}
-					}).Variant(kit.ButtonSecondary).Size(26).Render(cx),
-				)))
-		}
-	} else {
-		connRows = append(connRows,
-			settingRow("DeepSeek API Key", "从 DeepSeek 开放平台获取",
-				el.Div().W(el.Dp(240)).Child(s.apiKeyInput.Render(cx))),
-			settingRow("DeepSeek Base URL", "默认 https://api.deepseek.com/v1",
-				el.Div().W(el.Dp(240)).Child(s.baseURLInput.Render(cx))),
-		)
+	connRows := []el.Element{
+		settingRow("Base URL", "OpenAI Responses 协议地址（官方或本机 Magpie 网关）",
+			el.Div().W(el.Dp(250)).Child(s.baseURLIn.Render(cx))),
+		settingRow("API Key", "支持 OPENAI_API_KEY 环境变量，本机 Magpie 可留空",
+			el.Div().W(el.Dp(250)).Child(s.apiKeyIn.Render(cx))),
+		settingRow("网关检测与模型列表", s.modelsStatus,
+			el.Div().Row().Items(el.Center).Gap(6).Child(
+				kit.Button("检测 Magpie", s.detectMagpie).Variant(kit.ButtonSecondary).Size(28).Render(cx),
+				kit.Button("拉取模型", func() { s.fetchModelsWithToast(true) }).Variant(kit.ButtonGhost).Size(28).Render(cx),
+			)),
+	}
+	if len(s.models) > 0 {
+		connRows = append(connRows, settingRow("快捷应用模型", "从已拉取列表一键填入主力/深度模型",
+			el.Div().Row().Items(el.Center).Gap(6).Child(
+				el.Div().W(el.Dp(160)).Child(s.modelPickSel.Render(cx)),
+				kit.Button("主力", func() {
+					if v := strings.TrimSpace(s.modelPickSel.Value()); v != "" {
+						s.fastModelIn.SetValue(v)
+						s.persistSilent(true)
+					}
+				}).Variant(kit.ButtonSecondary).Size(26).Render(cx),
+				kit.Button("深度", func() {
+					if v := strings.TrimSpace(s.modelPickSel.Value()); v != "" {
+						s.deepModelIn.SetValue(v)
+						s.persistSilent(true)
+					}
+				}).Variant(kit.ButtonSecondary).Size(26).Render(cx),
+			)))
 	}
 
 	return el.Div().Gap(16).Items(el.Stretch).Child(
-		settingGroup("接入方式与凭证", connRows...),
-		settingGroup("模型与输出参数",
-			settingRow("快速问答模型", "用于日常快问、工具调用与提示词回放",
+		settingGroup("OpenAI Responses API（投研与直播共用）", connRows...),
+		settingGroup("模型参数",
+			settingRow("主力 / 直播模型", "用于快问、工具调用与 5m AI 直播交易决策",
 				el.Div().W(el.Dp(240)).Child(s.fastModelIn.Render(cx))),
-			settingRow("深度研判模型", "用于 5 阶段多空辩论与盘前/盘后复盘",
+			settingRow("深度研判模型", "用于多空辩论与盘前/盘后复盘",
 				el.Div().W(el.Dp(240)).Child(s.deepModelIn.Render(cx))),
 			settingRow("最大输出 Tokens", "单次回复允许生成的最大 Token 上限",
 				el.Div().W(el.Dp(100)).Child(s.maxTokensIn.Render(cx))),
+		),
+	)
+}
+
+func (s *SettingsPage) renderLiveTradeSection(cx *el.Context) el.Element {
+	statusTxt := "未配置"
+	statusCol := theme.Muted
+	if s.cfgMgr.Get().IsLongbridgeConfigured() {
+		statusTxt = "已配置"
+		statusCol = theme.Success
+	}
+	return el.Div().Gap(16).Items(el.Stretch).Child(
+		settingGroup("长桥证券 (Longbridge OpenAPI)",
+			settingRow("连接状态", "支持环境变量 LONGPORT_APP_KEY / SECRET / ACCESS_TOKEN 自动加载",
+				el.Text(statusTxt).TextSize(12).Bold().TextColor(statusCol)),
+			settingRow("App Key", "长桥 OpenAPI App Key",
+				el.Div().W(el.Dp(240)).Child(s.lbAppKeyIn.Render(cx))),
+			settingRow("App Secret", "长桥 OpenAPI App Secret",
+				el.Div().W(el.Dp(240)).Child(s.lbAppSecretIn.Render(cx))),
+			settingRow("Access Token", "长桥 OpenAPI Access Token",
+				el.Div().W(el.Dp(240)).Child(s.lbAccessTokenIn.Render(cx))),
+		),
+		settingGroup("模拟账户参数",
+			settingRow("初始本金 (USD)", "默认 $100，重置模拟账本后生效",
+				el.Div().W(el.Dp(100)).Child(s.liveInitCashIn.Render(cx))),
+			settingRow("AI 决策周期 (分钟)", "默认每 5 分钟 K 线收盘触发一次",
+				el.Div().W(el.Dp(100)).Child(s.liveIntervalIn.Render(cx))),
+			settingRow("单票最大仓位 (%)", "默认 35%（滑点 5 bps、过期阈值 30s 自动生效）",
+				el.Div().W(el.Dp(100)).Child(s.liveMaxPosIn.Render(cx))),
 		),
 	)
 }
@@ -519,7 +529,7 @@ func (s *SettingsPage) renderAboutSection(cx *el.Context) el.Element {
 			settingRow("本地数据库目录", s.cfgMgr.Get().DataDir, el.Text("SQLite").TextSize(11).Mono().TextColor(theme.Muted)),
 		),
 		settingGroup("关于 CortexGo",
-			settingRow("运行时与架构", "Pure Go (CGO_ENABLED=0) · Keel Native UI · openmodu/modu · modernc.org/sqlite",
+			settingRow("运行时与架构", "Pure Go (CGO_ENABLED=0) · Keel Native UI · OpenAI Responses API · modernc.org/sqlite",
 				el.Text("Native").TextSize(11).Mono().TextColor(theme.PrimaryText)),
 		),
 	)

@@ -447,7 +447,7 @@ func (p *MonitorPage) generateReview(kind string) {
 		return
 	}
 	if !p.cfgMgr.Get().IsAIConfigured() {
-		p.showAlert(kit.ToneDanger, "未配置 AI 接入", "请先在「设置」中配置 Magpie 网关或 DeepSeek API Key")
+		p.showAlert(kit.ToneDanger, "未配置 AI 模型", "请先前往「偏好设置 → AI 模型 (Responses)」配置 Base URL 与 API Key")
 		return
 	}
 	p.generating = true
@@ -739,7 +739,7 @@ func (p *MonitorPage) runPromptReplay() {
 		return
 	}
 	if !p.cfgMgr.Get().IsAIConfigured() {
-		p.showAlert(kit.ToneDanger, "未配置 AI 接入", "提示词回放需要配置 Magpie 网关或 DeepSeek API Key")
+		p.showAlert(kit.ToneDanger, "未配置 AI 模型", "提示词回放需要先在「偏好设置 → AI 模型 (Responses)」配置 Base URL 与 API Key")
 		return
 	}
 	sym := strings.TrimSpace(p.replaySymIn.Value())
