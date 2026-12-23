@@ -55,6 +55,8 @@ type LiveTradePage struct {
 	aiTab        string // "live" | "history"
 	aiToggle     *kit.ToggleGroupView
 	expandedPane string // "" | "chart" | "ledger" | "ai"
+	expandIcon   *kit.IconView
+	collapseIcon *kit.IconView
 
 	addSymInput       *kit.InputView
 	selectedAud       *livetrade.TradeAudit
@@ -82,6 +84,8 @@ func NewLiveTradePage(
 		ledgerTab:    "positions",
 		aiTab:        "live",
 		addSymInput:  kit.Input("").Placeholder("添加代码"),
+		expandIcon:   mustSVGIcon(svgExpandIcon),
+		collapseIcon: mustSVGIcon(svgCollapseIcon),
 	}
 	p.chartView.SetColorScheme("us")
 
@@ -187,6 +191,18 @@ func (p *LiveTradePage) benchLabel() string {
 	return "QQQ"
 }
 
+func (p *LiveTradePage) symName(canon string) string {
+	if canon == "" {
+		return ""
+	}
+	if p.snap.SymbolNames != nil {
+		if n := p.snap.SymbolNames[canon]; n != "" {
+			return n
+		}
+	}
+	return livetrade.LookupSymbolName(canon)
+}
+
 func (p *LiveTradePage) marketTitle() string {
 	if p.isHK() {
 		return "港股"
@@ -227,11 +243,36 @@ func (p *LiveTradePage) switchMarket(target string) {
 	emitToast(p.toast, kit.ToneInfo, label, fmt.Sprintf("观察池 %d 只 · 基准 %s", len(p.snap.Watchlist), p.benchLabel()))
 }
 
-func (p *LiveTradePage) renderZoomButton(cx *el.Context, paneID string) el.Element {
-	if p.expandedPane == paneID {
-		return kit.Button("还原", func() { p.expandedPane = "" }).Variant(kit.ButtonPrimary).Size(24).Render(cx)
+const (
+	svgExpandIcon   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M5 10V5h5v2H7v3H5zm9-5h5v5h-2V7h-3V5zm3 9h2v5h-5v-2h3v-3zM7 14v3h3v2H5v-5h2z"/></svg>`
+	svgCollapseIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>`
+)
+
+func mustSVGIcon(raw string) *kit.IconView {
+	ic, err := kit.SVGIcon([]byte(raw))
+	if err != nil {
+		return kit.Icon(kit.IconExternalLink)
 	}
-	return kit.Button("放大", func() { p.expandedPane = paneID }).Variant(kit.ButtonSecondary).Size(24).Render(cx)
+	return ic
+}
+
+func (p *LiveTradePage) renderZoomButton(cx *el.Context, paneID string) el.Element {
+	expanded := p.expandedPane == paneID
+	ic := p.expandIcon
+	fg := theme.Muted
+	bg := theme.Subtle
+	onClick := func() { p.expandedPane = paneID }
+	if expanded {
+		ic = p.collapseIcon
+		fg = theme.PrimaryText
+		bg = theme.Highlight
+		onClick = func() { p.expandedPane = "" }
+	}
+	return el.Div().W(el.Dp(26)).H(el.Dp(26)).Rounded(theme.RadiusMd).Bg(bg).Border(1, theme.Border).
+		NoShrink().Focusable(false).Items(el.Center).Justify(el.Center).
+		Hover(func(st *el.Style) { st.Bg(theme.Highlight) }).
+		OnClick(onClick).
+		Child(ic.Size(15).Color(fg).Render(cx))
 }
 
 func (p *LiveTradePage) selectSymbol(canon string) {
@@ -608,7 +649,7 @@ func (p *LiveTradePage) renderTopBar(cx *el.Context) el.Element {
 			p.renderMarketSwitchPill(),
 			el.Text(closedNote).TextSize(12).MaxLines(1).TextColor(theme.Muted), el.Div().Grow())
 		if p.expandedPane != "" {
-			bar.Child(kit.Button("还原视图 (Esc)", func() { p.expandedPane = "" }).Variant(kit.ButtonSecondary).Size(28).Render(cx))
+			bar.Child(p.renderZoomButton(cx, p.expandedPane))
 		}
 		if p.openSettings != nil && !cfg.IsLongbridgeConfigured() {
 			bar.Child(kit.Button("配置长桥", func() { p.openSettings("livetrade") }).Variant(kit.ButtonGhost).Size(28).Render(cx))
@@ -681,7 +722,7 @@ func (p *LiveTradePage) renderTopBar(cx *el.Context) el.Element {
 
 	right := el.Div().Row().Items(el.Center).Gap(6).NoShrink()
 	if p.expandedPane != "" {
-		right.Child(kit.Button("还原视图 (Esc)", func() { p.expandedPane = "" }).Variant(kit.ButtonSecondary).Size(28).Render(cx))
+		right.Child(p.renderZoomButton(cx, p.expandedPane))
 	}
 	if p.openSettings != nil && !cfg.IsLongbridgeConfigured() {
 		right.Child(kit.Button("配置长桥", func() { p.openSettings("livetrade") }).Variant(kit.ButtonSecondary).Size(28).Render(cx))
@@ -776,6 +817,11 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 	tickerHeader := el.Div().Row().Items(el.Center).Gap(8).Child(
 		el.Text(selCode).TextSize(14).Bold().Mono().MaxLines(1).NoShrink().TextColor(theme.Text),
 	)
+	if selName := p.symName(p.selectedSymbol); selName != "" {
+		tickerHeader.Child(
+			el.Text(selName).TextSize(13).Bold().MaxLines(1).NoShrink().TextColor(theme.Muted),
+		)
+	}
 	if sq, ok := p.snap.Quotes[p.selectedSymbol]; ok && sq.Last.IsPositive() {
 		chg := sq.ChangePct()
 		col := mc.DeltaColor(chg)
@@ -851,6 +897,13 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 			chip.Child(el.Div().W(el.Dp(5)).H(el.Dp(5)).Rounded(theme.RadiusFull).Bg(dotCol))
 		}
 		chip.Child(el.Text(code).TextSize(11).Mono().Bold().MaxLines(1).NoShrink().TextColor(codeCol))
+		if short := livetrade.ShortSymbolName(canon); short != "" && p.isHK() {
+			nameCol := theme.Muted
+			if selected {
+				nameCol = theme.RGB(0xFFFFFF)
+			}
+			chip.Child(el.Text(short).TextSize(10).MaxLines(1).NoShrink().TextColor(nameCol))
+		}
 		if hasQ && q.Last.IsPositive() {
 			chip.Child(el.Text(fmt.Sprintf("%+.1f%%", q.ChangePct())).TextSize(10).Mono().MaxLines(1).NoShrink().TextColor(pctCol))
 		}
@@ -943,8 +996,17 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 				item := d
 				chgCol := mc.DeltaColor(item.ChangePct)
 				relCol := mc.DeltaColor(item.RelVsQQQ)
+				itemName := item.Name
+				if itemName == "" {
+					itemName = p.symName(item.Symbol)
+				}
 				leftPart := el.Div().Grow().MinW(el.Dp(0)).Row().Items(el.Center).Gap(7).Child(
 					el.Text(market.DisplayCode(item.Symbol)).TextSize(12).Bold().Mono().MaxLines(1).NoShrink().TextColor(theme.Text),
+				)
+				if itemName != "" {
+					leftPart.Child(el.Text(itemName).TextSize(12).Bold().MaxLines(1).NoShrink().TextColor(theme.Text))
+				}
+				leftPart.Child(
 					el.Div().Px(6).Py(1).Rounded(theme.RadiusSm).Bg(theme.Bg).NoShrink().Child(
 						el.Text(item.Tag).TextSize(10).MaxLines(1).NoShrink().TextColor(theme.PrimaryText),
 					),
@@ -988,7 +1050,12 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 			}
 			leftInfo := el.Div().Row().Items(el.Center).Gap(8).Child(
 				el.Div().W(el.Dp(7)).H(el.Dp(7)).Rounded(theme.RadiusFull).Bg(col),
-				el.Text(market.DisplayCode(posCopy.Symbol)).TextSize(12).Bold().TextColor(theme.Text),
+				el.Text(market.DisplayCode(posCopy.Symbol)).TextSize(12).Bold().Mono().TextColor(theme.Text),
+			)
+			if posName := p.symName(posCopy.Symbol); posName != "" {
+				leftInfo.Child(el.Text(posName).TextSize(12).Bold().MaxLines(1).NoShrink().TextColor(theme.Text))
+			}
+			leftInfo.Child(
 				el.Text(sharesTxt+" 股 · 均价 "+cs+posCopy.AvgCost.StringFixed(2)).TextSize(11).Mono().TextColor(theme.Muted),
 			)
 			if posCopy.Stale {
@@ -1048,7 +1115,12 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 				tradeLeft := el.Div().Row().Items(el.Center).Gap(8).Child(
 					el.Text(tCopy.ExecutedAt.Local().Format("01-02 15:04")).TextSize(11).Mono().TextColor(theme.Muted),
 					el.Text(tCopy.Side).TextSize(11).Bold().TextColor(sideCol),
-					el.Text(market.DisplayCode(tCopy.Symbol)).TextSize(12).Bold().TextColor(theme.Text),
+					el.Text(market.DisplayCode(tCopy.Symbol)).TextSize(12).Bold().Mono().TextColor(theme.Text),
+				)
+				if trName := p.symName(tCopy.Symbol); trName != "" {
+					tradeLeft.Child(el.Text(trName).TextSize(12).Bold().MaxLines(1).NoShrink().TextColor(theme.Text))
+				}
+				tradeLeft.Child(
 					el.Text(fmt.Sprintf("%s 股 @ %s%s", formatLiveDecimal(tCopy.Shares, shPlaces), cs, formatLiveDecimal(tCopy.FillPrice, 2))).TextSize(11).Mono().TextColor(theme.Text),
 				)
 				if tCopy.Side == "SELL" {
@@ -1150,7 +1222,11 @@ func (p *LiveTradePage) renderAIPanel(cx *el.Context) el.Element {
 		avgScore := (rs[0] + rs[1] + rs[2] + rs[3] + rs[4] + rs[5]) / 6.0
 		radarTitle := "全市场 · 六维决策雷达"
 		if p.snap.LatestDecisionSymbol != "" {
-			radarTitle = market.DisplayCode(p.snap.LatestDecisionSymbol) + " · 最新六维雷达"
+			radarTitle = market.DisplayCode(p.snap.LatestDecisionSymbol)
+			if rn := p.symName(p.snap.LatestDecisionSymbol); rn != "" {
+				radarTitle += " " + rn
+			}
+			radarTitle += " · 最新六维雷达"
 		}
 		radarBox := el.Div().Grow().MinH(el.Dp(230)).P(12).Rounded(theme.RadiusMd).Bg(theme.Subtle).Gap(6).Items(el.Stretch).Child(
 			el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
@@ -1239,6 +1315,9 @@ func renderDecisionCard(dec storage.LiveDecision) el.Element {
 	title := dec.Action
 	if dec.Symbol != "" {
 		title += " " + market.DisplayCode(dec.Symbol)
+		if name := livetrade.LookupSymbolName(dec.Symbol); name != "" {
+			title += " " + name
+		}
 	}
 	card := el.Div().P(10).Rounded(theme.RadiusMd).Bg(theme.Subtle).Gap(4).Items(el.Stretch).Child(
 		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(

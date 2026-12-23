@@ -189,6 +189,16 @@ func (a *App) OpenSettingsSection(section string) {
 	a.OpenSettings()
 }
 
+// LiveEngine returns the underlying AI live trading engine for status/tray integration.
+func (a *App) LiveEngine() *livetrade.Engine {
+	return a.liveEng
+}
+
+// PrivacyMode reports whether sensitive holdings & balances are currently masked.
+func (a *App) PrivacyMode() bool {
+	return a.cfgMgr.Get().PrivacyMode
+}
+
 // ToggleSettings toggles the in-window Preferences modal overlay.
 func (a *App) ToggleSettings() {
 	if a.settingsDlg != nil {

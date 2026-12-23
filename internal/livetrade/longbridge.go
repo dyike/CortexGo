@@ -326,11 +326,23 @@ func (f *LongbridgeFeed) loadLotSizes(ctx context.Context, qctx *lbquote.QuoteCo
 		return
 	}
 	for _, info := range infos {
-		if info == nil || info.Symbol == "" || info.LotSize <= 0 {
+		if info == nil || info.Symbol == "" {
 			continue
 		}
 		canon := FromLongbridgeSymbol(info.Symbol)
-		f.lotCache.Store(canon, int64(info.LotSize))
+		if info.LotSize > 0 {
+			f.lotCache.Store(canon, int64(info.LotSize))
+		}
+		name := info.NameCn
+		if name == "" {
+			name = info.NameHk
+		}
+		if name == "" {
+			name = info.NameEn
+		}
+		if name != "" {
+			RegisterSymbolName(canon, name)
+		}
 	}
 }
 

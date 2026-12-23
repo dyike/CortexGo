@@ -390,6 +390,7 @@ func (e *Engine) RunSentimentSelection(ctx context.Context, autoPromote bool) (S
 		mergedSeen[pk.Symbol] = true
 		merged = append(merged, DiscoveredStock{
 			Symbol:      pk.Symbol,
+			Name:        LookupSymbolName(pk.Symbol),
 			Last:        pk.Last,
 			ChangePct:   pk.ChangePct,
 			RelVsQQQ:    pk.RelVsQQQ,

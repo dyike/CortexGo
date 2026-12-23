@@ -99,6 +99,7 @@ type EngineSnapshot struct {
 	HunterRanks          []HunterRank
 	Discoveries          []DiscoveredStock
 	Sentiment            SentimentReport
+	SymbolNames          map[string]string
 	Quotes               map[string]QuoteSnapshot
 	Positions            []LivePositionView
 	Trades               []storage.LiveTrade
@@ -1379,6 +1380,39 @@ func (e *Engine) SnapshotState() EngineSnapshot {
 	}
 	for i := range discoveries {
 		discoveries[i].InWatchlist = watchMap[discoveries[i].Symbol]
+		if discoveries[i].Name == "" {
+			discoveries[i].Name = LookupSymbolName(discoveries[i].Symbol)
+		}
+	}
+
+	symNames := make(map[string]string, len(activeWatch)+len(posViews)+len(discoveries)+4)
+	addName := func(sym string) {
+		if sym == "" {
+			return
+		}
+		if _, ok := symNames[sym]; ok {
+			return
+		}
+		if name := LookupSymbolName(sym); name != "" {
+			symNames[sym] = name
+		}
+	}
+	addName(benchSym)
+	for _, s := range activeWatch {
+		c, _ := market.NormalizeSymbol(s)
+		addName(c)
+	}
+	for _, pv := range posViews {
+		addName(pv.Symbol)
+	}
+	for _, d := range discoveries {
+		addName(d.Symbol)
+	}
+	for _, tr := range trades {
+		addName(tr.Symbol)
+	}
+	for _, dec := range decisions {
+		addName(dec.Symbol)
 	}
 
 	return EngineSnapshot{
@@ -1431,6 +1465,7 @@ func (e *Engine) SnapshotState() EngineSnapshot {
 		HunterRanks:          ranks,
 		Discoveries:          discoveries,
 		Sentiment:            sentReport,
+		SymbolNames:          symNames,
 		Quotes:               quotes,
 		Positions:            posViews,
 		Trades:               trades,

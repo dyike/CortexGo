@@ -33,6 +33,7 @@ func DefaultDiscoveryUniverse() []string {
 // DiscoveredStock represents a ranked live US market opportunity outside (or inside) the current watchlist.
 type DiscoveredStock struct {
 	Symbol       string          `json:"symbol"`
+	Name         string          `json:"name,omitempty"`
 	Last         decimal.Decimal `json:"last"`
 	PrevClose    decimal.Decimal `json:"prev_close"`
 	ChangePct    float64         `json:"change_pct"`
@@ -107,6 +108,9 @@ func (e *Engine) DiscoverOpportunities(ctx context.Context, limit int) ([]Discov
 					continue
 				}
 				canon, _ := market.NormalizeSymbol(mq.Symbol)
+				if mq.Name != "" {
+					RegisterSymbolName(canon, mq.Name)
+				}
 				quotes = append(quotes, QuoteSnapshot{
 					Symbol:     canon,
 					Last:       decimal.NewFromFloat(mq.Price),
@@ -123,10 +127,14 @@ func (e *Engine) DiscoverOpportunities(ctx context.Context, limit int) ([]Discov
 		}
 	}
 	if len(quotes) == 0 {
-		return nil, fmt.Errorf("未获取到美股扫描行情，请先连接长桥或检查网络")
+		return nil, fmt.Errorf("未获取到扫描行情，请先连接长桥或检查网络")
 	}
 
-	// Determine QQQ benchmark intraday change for relative strength calculation
+	// Determine benchmark intraday change for relative strength calculation
+	benchLabel := market.DisplayCode(benchSym)
+	if benchLabel == "" {
+		benchLabel = "QQQ"
+	}
 	qqqChg := 0.0
 	for _, q := range quotes {
 		if q.Symbol == benchSym && q.Last.IsPositive() {
@@ -191,17 +199,17 @@ func (e *Engine) DiscoverOpportunities(ctx context.Context, limit int) ([]Discov
 		}
 
 		tag := "强势领涨"
-		reason := fmt.Sprintf("跑赢 QQQ %+.2f%% · 日内位置 %.0f%%", rel, rangePos)
+		reason := fmt.Sprintf("跑赢 %s %+.2f%% · 日内位置 %.0f%%", benchLabel, rel, rangePos)
 		switch {
 		case isHedge && chg > 0.3 && qqqChg < -0.3:
 			tag = "逆势对冲"
-			reason = fmt.Sprintf("大盘走弱(QQQ %+.2f%%)时逆势走强 %+.2f%%", qqqChg, chg)
+			reason = fmt.Sprintf("大盘走弱(%s %+.2f%%)时逆势走强 %+.2f%%", benchLabel, qqqChg, chg)
 		case chg > 0 && qqqChg < -0.5 && rel >= 1.5:
 			tag = "逆势抗跌"
-			reason = fmt.Sprintf("弱市逆涨 %+.2f%%，跑赢 QQQ %+.2f%%", chg, rel)
+			reason = fmt.Sprintf("弱市逆涨 %+.2f%%，跑赢 %s %+.2f%%", chg, benchLabel, rel)
 		case chg >= 2.0 && rangePos >= 75:
 			tag = "高位突破"
-			reason = fmt.Sprintf("放量贴近日高(%.0f%%)，强于 QQQ %+.2f%%", rangePos, rel)
+			reason = fmt.Sprintf("放量贴近日高(%.0f%%)，强于 %s %+.2f%%", rangePos, benchLabel, rel)
 		case chg <= -4.0 && rangePos >= 45:
 			tag = "超跌修复"
 			score = math.Max(score, 56+rangePos*0.15)
@@ -212,6 +220,7 @@ func (e *Engine) DiscoverOpportunities(ctx context.Context, limit int) ([]Discov
 
 		candidates = append(candidates, DiscoveredStock{
 			Symbol:      q.Symbol,
+			Name:        LookupSymbolName(q.Symbol),
 			Last:        q.Last,
 			PrevClose:   q.PrevClose,
 			ChangePct:   finiteOrZero(chg),

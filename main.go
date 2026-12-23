@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dyike/keel/ui/core"
 	"github.com/dyike/keel/ui/el"
 	"github.com/dyike/keel/ui/kit"
 	"github.com/dyike/keel/ui/window"
@@ -27,6 +28,7 @@ func main() {
 	screenshot := flag.String("screenshot", "", "render a headless screenshot PNG and exit")
 	startPage := flag.String("page", "", "optional initial page ID to open")
 	configPath := flag.String("config", "", "optional path to config.json")
+	startInTray := flag.Bool("tray", false, "start minimized in the system tray without opening the main window")
 	liveDaemon := flag.Bool("live-daemon", false, "run the AI live paper trading room headlessly")
 	untilClose := flag.Bool("until-close", false, "with --live-daemon, exit cleanly after the current US/HK trading day closes (waits through HKEX lunch break)")
 	flag.Parse()
@@ -54,6 +56,7 @@ func main() {
 		application.SelectPage(*startPage)
 	}
 
+	root := el.Root(application)
 	opts := window.Options{
 		Title:               "CortexGo · AI 股票投研终端",
 		Width:               1280,
@@ -67,7 +70,7 @@ func main() {
 			Left:    16,
 			Spacing: 20,
 		},
-		Content: el.Root(application),
+		Content: root,
 	}
 
 	if *screenshot != "" {
@@ -83,6 +86,33 @@ func main() {
 		return
 	}
 
+	var (
+		winMu sync.Mutex
+		win   *window.Window
+	)
+	openWindow := func(pageID string) {
+		if pageID != "" {
+			application.SelectPage(pageID)
+		}
+		winMu.Lock()
+		cur := win
+		winMu.Unlock()
+		if cur != nil && !cur.Closed() {
+			cur.Raise()
+			return
+		}
+		winOpts := opts
+		winOpts.OnClose = func() {
+			winMu.Lock()
+			win = nil
+			winMu.Unlock()
+		}
+		opened := window.Open(winOpts)
+		winMu.Lock()
+		win = opened
+		winMu.Unlock()
+	}
+
 	if window.NativeApplicationMenu() {
 		_ = window.SetApplicationMenu(
 			window.MenuItem{
@@ -93,7 +123,7 @@ func main() {
 						ID:       "app.settings",
 						Title:    "设置…",
 						Shortcut: "Cmd+,",
-						OnSelect: func() { application.SelectPage("settings") },
+						OnSelect: func() { core.Update(func() { openWindow("settings") }) },
 					},
 					{Separator: true},
 					{
@@ -120,8 +150,23 @@ func main() {
 		)
 	}
 
-	window.Open(opts)
-	window.Main()
+	tc, trayErr := startSystemTray(application, openWindow)
+	if trayErr != nil {
+		log.Printf("system tray unavailable (falling back to standard window mode): %v", trayErr)
+		openWindow("")
+		window.Main()
+		return
+	}
+
+	if !*startInTray {
+		openWindow("")
+	}
+	window.MainWithOptions(window.MainOptions{
+		KeepAlive: true,
+		OnQuit: func() {
+			tc.Close()
+		},
+	})
 }
 
 func runLiveDaemon(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service, untilClose bool) {
