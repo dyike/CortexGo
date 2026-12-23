@@ -40,6 +40,7 @@ type LiveTradePage struct {
 	cfgMgr       *config.Manager
 	engine       *livetrade.Engine
 	openSettings func(section string)
+	onOpenKLine  func(symbol, name string)
 	toast        ToastFunc
 
 	snap           livetrade.EngineSnapshot
@@ -183,6 +184,11 @@ func NewLiveTradePage(
 		p.loadSelectedKLine()
 	}
 	return p
+}
+
+// SetOpenKLine registers a callback to jump directly from the live room to the unified K-Line desk.
+func (p *LiveTradePage) SetOpenKLine(fn func(symbol, name string)) {
+	p.onOpenKLine = fn
 }
 
 func (p *LiveTradePage) isHK() bool {
@@ -896,11 +902,18 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 		}
 	}
 
-	controls := el.Div().Row().Items(el.Center).Gap(6)
+	controls := el.Div().Row().Items(el.Center).Gap(6).NoShrink()
 	if !p.snap.MarketClosed {
 		controls.Child(
 			kit.Button(qbLabel, func() { p.quickBuy(p.selectedSymbol, qbAmt) }).Variant(kit.ButtonSecondary).Size(26).Render(cx),
-			el.Div().W(el.Dp(126)).Child(p.addSymInput.Render(cx)),
+			el.Div().W(el.Dp(116)).Child(p.addSymInput.Render(cx)),
+		)
+	}
+	if p.onOpenKLine != nil && p.selectedSymbol != "" {
+		selSym := p.selectedSymbol
+		selName := p.symName(selSym)
+		controls.Child(
+			kit.Button("深度K线", func() { p.onOpenKLine(selSym, selName) }).Variant(kit.ButtonGhost).Size(26).Render(cx),
 		)
 	}
 	controls.Child(p.chartToggle.Render(cx), p.renderZoomButton(cx, "chart"))

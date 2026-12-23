@@ -709,6 +709,104 @@ func (e *Engine) RemoveWatchSymbol(symbol string) error {
 	return nil
 }
 
+// IsLiveSubscribed reports whether symbol is currently in either the US or HK AI live pool.
+func (e *Engine) IsLiveSubscribed(symbol string) bool {
+	canon, mkt := market.NormalizeSymbol(symbol)
+	if canon == "" {
+		return false
+	}
+	cfg := e.cfgMgr.Get()
+	var list []string
+	switch mkt {
+	case market.MarketUS:
+		list = cfg.WatchlistFor(config.LiveMarketUS)
+	case market.MarketHK:
+		list = cfg.WatchlistFor(config.LiveMarketHK)
+	default:
+		return false
+	}
+	for _, s := range list {
+		c, _ := market.NormalizeSymbol(s)
+		if strings.EqualFold(c, canon) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllLiveSubscribedSymbols returns all canonical symbols subscribed across both US and HK live pools.
+func (e *Engine) AllLiveSubscribedSymbols() []string {
+	cfg := e.cfgMgr.Get()
+	var raw []string
+	raw = append(raw, cfg.WatchlistFor(config.LiveMarketUS)...)
+	raw = append(raw, cfg.WatchlistFor(config.LiveMarketHK)...)
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		c, _ := market.NormalizeSymbol(s)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// ToggleLiveSubscription adds or removes a US/HK symbol from its corresponding AI live watchlist,
+// regardless of which market session is currently active.
+func (e *Engine) ToggleLiveSubscription(raw string) (bool, error) {
+	canon, mkt := market.NormalizeSymbol(raw)
+	if canon == "" || (mkt != market.MarketUS && mkt != market.MarketHK) {
+		return false, fmt.Errorf("AI 直播间仅支持订阅美股或港股标的（如 NVDA / 00700.HK）")
+	}
+	isHK := mkt == market.MarketHK
+	added := false
+	err := e.cfgMgr.Update(func(c *config.Config) {
+		list := &c.LiveWatchlist
+		if isHK {
+			list = &c.LiveHKWatchlist
+		}
+		if len(*list) == 0 {
+			if isHK {
+				*list = append([]string{}, c.WatchlistFor(config.LiveMarketHK)...)
+			} else {
+				*list = append([]string{}, c.WatchlistFor(config.LiveMarketUS)...)
+			}
+		}
+		var next []string
+		found := false
+		for _, s := range *list {
+			cs, _ := market.NormalizeSymbol(s)
+			if strings.EqualFold(cs, canon) {
+				found = true
+				continue
+			}
+			next = append(next, s)
+		}
+		if found {
+			if len(next) > 0 {
+				*list = next
+			}
+			added = false
+		} else {
+			*list = append(*list, canon)
+			added = true
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	if e.feed != nil && e.feed.Status().Connected {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_ = e.feed.UpdateSymbols(ctx, e.allSubscribedSymbols())
+		}()
+	}
+	e.notify()
+	return added, nil
+}
+
 // ResetAccount resets the active live ledger (US or HK, local or Longbridge budget sub-account).
 func (e *Engine) ResetAccount() error {
 	cfg := e.cfgMgr.Get()

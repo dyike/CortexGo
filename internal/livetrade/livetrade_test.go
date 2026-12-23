@@ -1127,4 +1127,17 @@ func TestPerMarketIsolationHKAndUS(t *testing.T) {
 	if usSnap.Sentiment.Summary != "美股 AI 算力催化" || usSnap.BrokerInfo.Currency != "USD" {
 		t.Fatalf("unexpected US sentiment/broker: %+v / %+v", usSnap.Sentiment, usSnap.BrokerInfo)
 	}
+
+	// Cross-market ToggleLiveSubscription works for both HK and US regardless of active market!
+	addedHK, err := eng.ToggleLiveSubscription("01299.HK")
+	if err != nil || !addedHK || !eng.IsLiveSubscribed("hk01299") {
+		t.Fatalf("expected hk01299 added to HK live pool while US is active, got added=%v err=%v", addedHK, err)
+	}
+	removedHK, err := eng.ToggleLiveSubscription("hk01299")
+	if err != nil || removedHK || eng.IsLiveSubscribed("hk01299") {
+		t.Fatalf("expected hk01299 removed from HK live pool, got added=%v err=%v", removedHK, err)
+	}
+	if _, err := eng.ToggleLiveSubscription("sh600519"); err == nil {
+		t.Fatalf("expected CN A-share live subscription to return clear error")
+	}
 }

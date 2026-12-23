@@ -231,3 +231,106 @@ func TestLiveTradePageSwitchMarketAndDiscoverUI(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(saveDir, "workspace_1280x800.png"), pngStd, 0o644)
 	}
 }
+
+func TestWatchKLinePageUnifiedDesk(t *testing.T) {
+	ui.RegisterThemes()
+	ui.ApplyTheme("dark")
+
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveWatchlist = []string{"usNVDA", "usAAPL", "usTSLA", "usMSFT"}
+		c.LiveHKWatchlist = []string{"hk00700", "hk09988", "hk03690"}
+	})
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_ = db.UpsertWatchItem(storage.WatchItem{Symbol: "sh600519", Name: "贵州茅台", Market: market.MarketCN, Shares: 100, CostPrice: 1480})
+	_ = db.UpsertWatchItem(storage.WatchItem{Symbol: "hk00700", Name: "腾讯控股", Market: market.MarketHK})
+	_ = db.UpsertWatchItem(storage.WatchItem{Symbol: "usNVDA", Name: "英伟达", Market: market.MarketUS})
+
+	eng := livetrade.NewEngineWithDeps(cfgMgr, db, nil, nil, nil)
+	defer eng.Close()
+
+	desk := NewWatchKLinePage(db, market.NewService(), cfgMgr, eng, nil, nil, nil)
+	now := time.Now()
+	desk.quotes["sh600519"] = market.Quote{Symbol: "sh600519", Name: "贵州茅台", Price: 1528.00, PrevClose: 1510.00, Change: 18.00, ChangePct: 1.19, Open: 1512, High: 1535, Low: 1508, Amount: 420000}
+	desk.quotes["hk00700"] = market.Quote{Symbol: "hk00700", Name: "腾讯控股", Price: 360.60, PrevClose: 344.60, Change: 16.00, ChangePct: 4.64, Open: 350, High: 365, Low: 349, Amount: 9.8e9}
+	desk.quotes["usNVDA"] = market.Quote{Symbol: "usNVDA", Name: "英伟达", Price: 142.80, PrevClose: 136.50, Change: 6.30, ChangePct: 4.62, Open: 138, High: 143.5, Low: 137.2, Amount: 3.1e10}
+	desk.quotes["usAAPL"] = market.Quote{Symbol: "usAAPL", Name: "苹果", Price: 254.20, PrevClose: 250.00, Change: 4.20, ChangePct: 1.68}
+	desk.quotes["hk09988"] = market.Quote{Symbol: "hk09988", Name: "阿里巴巴-W", Price: 83.85, PrevClose: 81.50, Change: 2.35, ChangePct: 2.88}
+	desk.rebuildEntries()
+
+	// Seed realistic K-line bars for visual verification
+	desk.selectedSym = "usNVDA"
+	desk.kline.symbol = "usNVDA"
+	desk.kline.name = "英伟达"
+	desk.kline.mkt = market.MarketUS
+	desk.kline.quote = desk.quotes["usNVDA"]
+	bars := make([]market.KLineBar, 80)
+	base := 130.0
+	for i := range bars {
+		o := base + float64(i%7-3)*0.45
+		c := o + float64((i*3)%5-2)*0.4
+		hi, lo := o, o
+		if c > hi {
+			hi = c
+		}
+		if c < lo {
+			lo = c
+		}
+		bars[i] = market.KLineBar{
+			Time:      now.AddDate(0, 0, i-80).Format("2006-01-02"),
+			Open:      o,
+			High:      hi + 0.6,
+			Low:       lo - 0.5,
+			Close:     c,
+			Volume:    float64(20000000 + i*250000),
+			ChangePct: (c - o) / o * 100,
+		}
+		base = c
+	}
+	desk.kline.chartView.SetBars(bars)
+	desk.kline.loading = false
+
+	// Verify "live" filter lists all US + HK AI-subscribed stocks
+	desk.activeFilter = "live"
+	desk.rebuildEntries()
+	if len(desk.entries) != 7 {
+		t.Fatalf("expected 7 AI-subscribed entries across US+HK, got %d", len(desk.entries))
+	}
+	desk.activeFilter = "all"
+	desk.rebuildEntries()
+
+	w := window.OpenHeadless(window.Options{
+		Title:   "Unified WatchKLine Desk",
+		Width:   1060,
+		Height:  740,
+		Content: el.Root(desk),
+	})
+	defer w.Close()
+
+	saveDir := os.Getenv("CORTEX_SAVE_SCREENSHOTS")
+	pngDark, err := w.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot(dark): %v", err)
+	}
+	if saveDir != "" {
+		_ = os.WriteFile(filepath.Join(saveDir, "watch_kline_dark.png"), pngDark, 0o644)
+	}
+
+	ui.ApplyTheme("light")
+	pngLight, err := w.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot(light): %v", err)
+	}
+	if saveDir != "" {
+		_ = os.WriteFile(filepath.Join(saveDir, "watch_kline_light.png"), pngLight, 0o644)
+	}
+}

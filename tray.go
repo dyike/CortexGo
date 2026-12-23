@@ -177,11 +177,8 @@ func (tc *trayController) buildMenu() []tray.MenuItem {
 			{ID: "page.livetrade", Title: "AI 直播间", OnSelect: func() {
 				core.Update(func() { tc.openWindow("livetrade") })
 			}},
-			{ID: "page.watchlist", Title: "自选看板", OnSelect: func() {
+			{ID: "page.watchlist", Title: "看盘与K线", OnSelect: func() {
 				core.Update(func() { tc.openWindow("watchlist") })
-			}},
-			{ID: "page.kline", Title: "K线分析", OnSelect: func() {
-				core.Update(func() { tc.openWindow("kline") })
 			}},
 			{ID: "page.market", Title: "市场资金", OnSelect: func() {
 				core.Update(func() { tc.openWindow("market") })

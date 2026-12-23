@@ -36,8 +36,7 @@ type App struct {
 	notifier    *kit.NotifierView
 	statusBar   *kit.StatusBarView
 
-	watchlist  *views.WatchlistView
-	kline      *views.KLinePage
+	watchDesk  *views.WatchKLinePage
 	marketPage *views.MarketPage
 	agent      *views.AgentPage
 	monitorPg  *views.MonitorPage
@@ -81,8 +80,8 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 	}
 
 	openKLine := func(symbol, name string) {
-		a.kline.LoadSymbol(symbol, name)
-		a.shell.SetValue("kline")
+		a.watchDesk.LoadSymbol(symbol, name)
+		a.shell.SetValue("watchlist")
 	}
 	openSearch := func() {
 		a.palette.SetValue(true)
@@ -96,30 +95,15 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 		a.agent.AskPrompt(prompt)
 	}
 
-	a.watchlist = views.NewWatchlistView(db, marketSvc, cfgMgr, openKLine, openSearch, openAgent, toast)
-	a.kline = views.NewKLinePage(
-		marketSvc,
-		cfgMgr,
-		openSearch,
-		func(symbol, name, mkt string) bool {
-			if a.watchlist.HasSymbol(symbol) {
-				a.watchlist.RemoveSymbol(symbol)
-				return false
-			}
-			a.watchlist.AddSymbol(symbol, name, mkt)
-			return true
-		},
-		a.watchlist.HasSymbol,
-		openAgent,
-		toast,
-	)
-	a.marketPage = views.NewMarketPage(cfgMgr, db, marketSvc, openKLine, a.watchlist.AddSymbol, askDeepSeek, toast)
+	a.watchDesk = views.NewWatchKLinePage(db, marketSvc, cfgMgr, a.liveEng, openSearch, openAgent, toast)
+	a.marketPage = views.NewMarketPage(cfgMgr, db, marketSvc, openKLine, a.watchDesk.AddSymbol, askDeepSeek, toast)
 	a.agent = views.NewAgentPage(cfgMgr, db, a.aiSvc, func() {
 		a.OpenSettings()
 	}, toast)
 	a.monitorPg = views.NewMonitorPage(cfgMgr, db, marketSvc, a.monitorEng, openKLine, toast)
 	a.tradingPg = views.NewTradingPage(cfgMgr, db, marketSvc, openKLine, toast)
 	a.livePg = views.NewLiveTradePage(cfgMgr, a.liveEng, a.OpenSettingsSection, toast)
+	a.livePg.SetOpenKLine(openKLine)
 	a.settings = views.NewSettingsPage(cfgMgr, nil, func() {
 		a.agent.RefreshModels()
 		a.liveEng.RefreshMode()
@@ -212,6 +196,9 @@ func (a *App) SelectPage(id string) {
 		a.OpenSettings()
 		return
 	}
+	if id == "kline" {
+		id = "watchlist"
+	}
 	if a.settingsDlg != nil && a.settingsDlg.Value() {
 		a.settingsDlg.SetValue(false)
 	}
@@ -240,17 +227,10 @@ func (a *App) buildShell() *kit.AppShellView {
 
 	shell.Page(kit.AppPage{
 		ID:     "watchlist",
-		Title:  "自选看板",
+		Title:  "看盘与K线",
 		Icon:   kit.IconStar,
 		Fill:   true,
-		Create: func() el.View { return a.watchlist },
-	})
-	shell.Page(kit.AppPage{
-		ID:     "kline",
-		Title:  "K线分析",
-		Icon:   kit.IconCalendar,
-		Fill:   true,
-		Create: func() el.View { return a.kline },
+		Create: func() el.View { return a.watchDesk },
 	})
 	shell.Page(kit.AppPage{
 		ID:     "market",
@@ -371,13 +351,12 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 
 	defaultNavItems := func() []kit.CommandItem {
 		return []kit.CommandItem{
-			{Title: "前往 · 自选看板", Group: "导航", Shortcut: "⌘1", Icon: kit.IconStar, Action: func() { a.shell.SetValue("watchlist") }},
-			{Title: "前往 · K线分析", Group: "导航", Shortcut: "⌘2", Icon: kit.IconCalendar, Action: func() { a.shell.SetValue("kline") }},
-			{Title: "前往 · 市场资金", Group: "导航", Shortcut: "⌘3", Icon: kit.IconInbox, Action: func() { a.shell.SetValue("market") }},
-			{Title: "前往 · AI 投研", Group: "导航", Shortcut: "⌘4", Icon: kit.IconFile, Action: func() { a.shell.SetValue("agent") }},
-			{Title: "前往 · 监控复盘", Group: "导航", Shortcut: "⌘5", Icon: kit.IconBell, Action: func() { a.shell.SetValue("monitor") }},
-			{Title: "前往 · 模拟风控", Group: "导航", Shortcut: "⌘6", Icon: kit.IconCheck, Action: func() { a.shell.SetValue("trading") }},
-			{Title: "前往 · AI 直播间", Group: "导航", Shortcut: "⌘7", Icon: kit.IconClock, Action: func() { a.shell.SetValue("livetrade") }},
+			{Title: "前往 · 看盘与K线", Group: "导航", Shortcut: "⌘1", Icon: kit.IconStar, Action: func() { a.shell.SetValue("watchlist") }},
+			{Title: "前往 · 市场资金", Group: "导航", Shortcut: "⌘2", Icon: kit.IconInbox, Action: func() { a.shell.SetValue("market") }},
+			{Title: "前往 · AI 投研", Group: "导航", Shortcut: "⌘3", Icon: kit.IconFile, Action: func() { a.shell.SetValue("agent") }},
+			{Title: "前往 · 监控复盘", Group: "导航", Shortcut: "⌘4", Icon: kit.IconBell, Action: func() { a.shell.SetValue("monitor") }},
+			{Title: "前往 · 模拟风控", Group: "导航", Shortcut: "⌘5", Icon: kit.IconCheck, Action: func() { a.shell.SetValue("trading") }},
+			{Title: "前往 · AI 直播间", Group: "导航", Shortcut: "⌘6", Icon: kit.IconClock, Action: func() { a.shell.SetValue("livetrade") }},
 			{Title: "打开偏好设置", Group: "导航", Shortcut: "⌘,", Icon: kit.IconSettings, Action: a.OpenSettings},
 		}
 	}
@@ -406,8 +385,8 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 						Group: "查看 K 线",
 						Icon:  kit.IconSearch,
 						Action: func() {
-							a.kline.LoadSymbol(res.Symbol, res.Name)
-							a.shell.SetValue("kline")
+							a.watchDesk.LoadSymbol(res.Symbol, res.Name)
+							a.shell.SetValue("watchlist")
 						},
 					})
 					items = append(items, kit.CommandItem{
@@ -419,13 +398,13 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 							a.agent.DiagnoseStock(res.Symbol, res.Name)
 						},
 					})
-					if !a.watchlist.HasSymbol(res.Symbol) {
+					if !a.watchDesk.HasSymbol(res.Symbol) {
 						items = append(items, kit.CommandItem{
 							Title: "+ 加入自选 · " + res.Name + " (" + market.DisplayCode(res.Symbol) + ")",
 							Group: "加入自选",
 							Icon:  kit.IconPlus,
 							Action: func() {
-								a.watchlist.AddSymbol(res.Symbol, res.Name, res.Market)
+								a.watchDesk.AddSymbol(res.Symbol, res.Name, res.Market)
 								a.shell.SetValue("watchlist")
 							},
 						})
@@ -493,8 +472,8 @@ func (a *App) runMarketTicker() {
 			if !market.IsAnyMarketOpen(time.Now()) {
 				continue
 			}
-			a.watchlist.RefreshQuotes()
-			a.kline.RefreshLive()
+			a.watchDesk.RefreshQuotes()
+			a.watchDesk.RefreshLive()
 			a.refreshIndices()
 		}
 	}
@@ -527,12 +506,11 @@ func (a *App) renderStatusBar(cx *el.Context) el.Element {
 func (a *App) Render(cx *el.Context) el.Element {
 	cx.Shortcut("mod+k", a.palette.Toggle)
 	cx.Shortcut("mod+1", func() { a.shell.SetValue("watchlist") })
-	cx.Shortcut("mod+2", func() { a.shell.SetValue("kline") })
-	cx.Shortcut("mod+3", func() { a.shell.SetValue("market") })
-	cx.Shortcut("mod+4", func() { a.shell.SetValue("agent") })
-	cx.Shortcut("mod+5", func() { a.shell.SetValue("monitor") })
-	cx.Shortcut("mod+6", func() { a.shell.SetValue("trading") })
-	cx.Shortcut("mod+7", func() { a.shell.SetValue("livetrade") })
+	cx.Shortcut("mod+2", func() { a.shell.SetValue("market") })
+	cx.Shortcut("mod+3", func() { a.shell.SetValue("agent") })
+	cx.Shortcut("mod+4", func() { a.shell.SetValue("monitor") })
+	cx.Shortcut("mod+5", func() { a.shell.SetValue("trading") })
+	cx.Shortcut("mod+6", func() { a.shell.SetValue("livetrade") })
 	cx.Shortcut("mod+,", a.ToggleSettings)
 	cx.Shortcut("mod+shift+h", a.TogglePrivacyMode)
 
