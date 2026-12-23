@@ -77,12 +77,12 @@ func NewTradingPage(
 		onOpenKLine:  onOpenKLine,
 		toast:        toast,
 		activeTab:    "paper",
-		ordSymIn:     kit.Input("").Placeholder("代码 如 600519"),
+		ordSymIn:     kit.Input("").Placeholder("代码"),
 		ordSideSel:   kit.Select("", "买入", "卖出"),
-		ordPriceIn:   kit.Input("").Placeholder("价格(留空取现价)"),
-		ordSharesIn:  kit.Input("").Placeholder("股数 如 100"),
-		ordStratIn:   kit.Input("").Placeholder("策略标签 如 resonance"),
-		ordReasonIn:  kit.Input("").Placeholder("交易逻辑/止损理由…"),
+		ordPriceIn:   kit.Input("").Placeholder("价格(可空)"),
+		ordSharesIn:  kit.Input("").Placeholder("股数"),
+		ordStratIn:   kit.Input("").Placeholder("策略标签"),
+		ordReasonIn:  kit.Input("").Placeholder("交易逻辑 / 止损理由…"),
 		riskEquityIn: kit.Input("").Placeholder("总资金(默认10万)"),
 		riskPctIn:    kit.Input("").Placeholder("单笔风险% (默认1.5)"),
 		riskEntryIn:  kit.Input("").Placeholder("入场价"),
@@ -389,12 +389,12 @@ func (p *TradingPage) renderPaperAccount(cx *el.Context) el.Element {
 	)
 
 	orderBar := el.Div().P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
-		el.Div().W(el.Dp(110)).Child(p.ordSymIn.Render(cx)),
+		el.Div().W(el.Dp(96)).Child(p.ordSymIn.Render(cx)),
 		el.Div().W(el.Dp(78)).Child(p.ordSideSel.Render(cx)),
-		el.Div().W(el.Dp(115)).Child(p.ordPriceIn.Render(cx)),
-		el.Div().W(el.Dp(95)).Child(p.ordSharesIn.Render(cx)),
-		el.Div().W(el.Dp(120)).Child(p.ordStratIn.Render(cx)),
-		el.Div().Grow().Child(p.ordReasonIn.Render(cx)),
+		el.Div().W(el.Dp(108)).Child(p.ordPriceIn.Render(cx)),
+		el.Div().W(el.Dp(84)).Child(p.ordSharesIn.Render(cx)),
+		el.Div().W(el.Dp(104)).Child(p.ordStratIn.Render(cx)),
+		el.Div().Grow().MinW(el.Dp(0)).Child(p.ordReasonIn.Render(cx)),
 		kit.Button("提交模拟委托", p.submitOrder).Size(32).Render(cx),
 	)
 
@@ -411,7 +411,7 @@ func (p *TradingPage) renderPaperAccount(cx *el.Context) el.Element {
 	posCard := el.Div().Grow().MinH(el.Dp(140)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text(fmt.Sprintf("当前持仓 (%d 只)", len(s.Positions))).TextSize(14).Bold(),
 	)
-	posList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
+	posList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(6).Items(el.Stretch)
 	if len(s.Positions) == 0 {
 		posList.Child(el.Text("当前空仓。可使用上方委托条模拟建仓，或在「风险定仓计算器」中算好股数后一键带入。").TextSize(12).TextColor(theme.Muted).P(8))
 	} else {
@@ -451,7 +451,7 @@ func (p *TradingPage) renderPaperAccount(cx *el.Context) el.Element {
 	trCard := el.Div().Grow().MinH(el.Dp(130)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text(fmt.Sprintf("最近成交流水 (%d 笔)", len(p.trades))).TextSize(14).Bold(),
 	)
-	trList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	trList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
 	for _, tr := range p.trades {
 		sideTxt := "买"
 		sideCol := mc.Up
@@ -573,7 +573,7 @@ func (p *TradingPage) renderAttribution(cx *el.Context) el.Element {
 	stratCard := el.Div().Grow().MinH(el.Dp(120)).P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text("按策略标签归因统计").TextSize(14).Bold(),
 	)
-	sList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	sList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
 	if len(a.ByStrategy) == 0 {
 		sList.Child(el.Text("暂无已平仓策略统计。").TextSize(12).TextColor(theme.Muted))
 	} else {

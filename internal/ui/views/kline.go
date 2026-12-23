@@ -291,10 +291,12 @@ func (p *KLinePage) Render(cx *el.Context) el.Element {
 	)
 
 	headerRight := el.Div().Row().Items(el.Center).Gap(8).Child(
-		kit.Button("刷新", func() {
-			p.loadQuote()
-			p.loadChart()
-		}).Variant(kit.ButtonGhost).Size(30).Render(cx),
+		el.Div().W(el.Dp(64)).Child(
+			kit.Button("刷新", func() {
+				p.loadQuote()
+				p.loadChart()
+			}).Loading(p.loading).Variant(kit.ButtonGhost).Size(30).Render(cx),
+		),
 		kit.Button("切换标的 ⌘K", func() {
 			if p.onOpenSearch != nil {
 				p.onOpenSearch()
@@ -355,10 +357,6 @@ func (p *KLinePage) Render(cx *el.Context) el.Element {
 		),
 	)
 
-	body := el.Div().HFull().Items(el.Stretch).P(16).Gap(8).Child(header, quoteStrip, controlRow1, controlRow2)
-	if p.loading {
-		body.Child(el.Text("正在加载行情与 K 线数据…").TextSize(12).TextColor(theme.Muted))
-	}
-	body.Child(p.chartView.Render(cx))
+	body := el.Div().HFull().Items(el.Stretch).P(16).Gap(8).Child(header, quoteStrip, controlRow1, controlRow2, p.chartView.Render(cx))
 	return body
 }

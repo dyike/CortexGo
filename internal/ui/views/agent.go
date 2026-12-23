@@ -747,7 +747,7 @@ func (p *AgentPage) renderSessionList(cx *el.Context) el.Element {
 		}).Icon(kit.IconPlus).Variant(kit.ButtonGhost).Size(26).Render(cx),
 	)
 
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
 	if len(p.sessions) == 0 {
 		list.Child(el.Text("暂无历史会话").TextSize(12).TextColor(theme.Muted).P(8))
 	} else {
@@ -762,12 +762,17 @@ func (p *AgentPage) renderSessionList(cx *el.Context) el.Element {
 			if sess.Mode == "debate" {
 				badge = "多空"
 			}
-			row := el.Div().Px(10).Py(8).Gap(3).Rounded(theme.RadiusMd).Bg(bg).OnClick(func() {
+			delBtn := el.Div().W(el.Dp(22)).H(el.Dp(22)).Rounded(theme.RadiusSm).NoShrink().Focusable(false).
+				Hover(func(st *el.Style) { st.Bg(theme.Subtle) }).
+				Items(el.Center).Justify(el.Center).OnClick(func() { p.deleteSession(sess.ID) }).Child(
+				kit.Icon(kit.IconTrash).Size(13).Color(theme.Muted).Render(cx),
+			)
+			row := el.Div().Px(10).Py(8).Gap(3).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).OnClick(func() {
 				p.selectSession(sess.ID)
 			}).Child(
-				el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(4).Child(
-					el.Text(sess.Title).TextSize(12).Bold(),
-					kit.Button("", func() { p.deleteSession(sess.ID) }).Icon(kit.IconTrash).Variant(kit.ButtonGhost).Size(20).Render(cx),
+				el.Div().MinW(el.Dp(0)).Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
+					el.Text(sess.Title).TextSize(12).Bold().MaxLines(1).Grow().MinW(el.Dp(0)),
+					delBtn,
 				),
 				el.Div().Row().Items(el.Center).Gap(6).Child(
 					el.Text(badge).TextSize(10).TextColor(theme.PrimaryText),
@@ -787,7 +792,7 @@ func (p *AgentPage) renderSessionList(cx *el.Context) el.Element {
 func (p *AgentPage) renderWorkspace(cx *el.Context) el.Element {
 	topLeft := el.Div().Row().Items(el.Center).Gap(10).Child(
 		p.modeGroup.Render(cx),
-		el.Div().W(el.Dp(230)).Child(p.modelSelect.Render(cx)),
+		el.Div().W(el.Dp(320)).Child(p.modelSelect.Render(cx)),
 	)
 	topRight := el.Div().Row().Items(el.Center).Gap(8)
 	if p.activeID != "" && len(p.messages) > 0 {
@@ -846,10 +851,12 @@ func (p *AgentPage) renderEmptyState(cx *el.Context) el.Element {
 		chips.Child(kit.Button(s.label, func() { p.sendPrompt(s.prompt) }).Variant(kit.ButtonSecondary).Size(30).Render(cx))
 	}
 
-	return el.Div().P(24).Gap(12).Items(el.Start).Child(
-		el.Text("AI 智能投研助手").TextSize(20).Bold(),
-		el.Text("由 openmodu/modu Agent Loop 驱动，可自动调用免费实时行情、K线技术指标、大盘指数与自选股工具；切换到「多空辩论」可运行 5 阶段多智能体深度研判。").TextSize(13).TextColor(theme.Muted),
-		chips,
+	return el.Div().Grow().Py(48).Px(24).Items(el.Center).Justify(el.Center).Child(
+		el.Div().MaxW(el.Dp(580)).Gap(14).Items(el.Center).Child(
+			el.Text("AI 智能投研助手").TextSize(22).Bold().TextColor(theme.Text),
+			el.Text("由 openmodu/modu Agent Loop 驱动，可自动调用实时行情、K 线技术指标、大盘指数与自选股工具；切换至「多空辩论」可运行 5 阶段多智能体深度研判。").TextSize(13).TextColor(theme.Muted),
+			chips,
+		),
 	)
 }
 
@@ -1026,7 +1033,7 @@ func (p *AgentPage) renderTemplatesPane(cx *el.Context) el.Element {
 		el.Div().Grow().Child(p.tplContentIn.Render(cx)),
 		kit.Button("添加模板", p.addPromptTemplate).Size(30).Render(cx),
 	)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 	for _, t := range p.templates {
 		tpl := t
 		list.Child(el.Div().P(12).Gap(6).Rounded(theme.RadiusMd).Bg(theme.Bg).Items(el.Stretch).Child(
@@ -1056,7 +1063,7 @@ func (p *AgentPage) renderKnowledgePane(cx *el.Context) el.Element {
 		el.Div().Grow().Child(p.kbContentIn.Render(cx)),
 		kit.Button("存入知识库", p.addKnowledgeDoc).Size(30).Render(cx),
 	)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 	if len(p.kbDocs) == 0 {
 		list.Child(el.Text("暂无私有知识库笔记。添加你的交易纪律、复盘经验或研报摘录后，AI 在对话中会自动通过 search_knowledge_base 工具检索调用。").TextSize(12).TextColor(theme.Muted).P(10))
 	}
@@ -1082,7 +1089,7 @@ func (p *AgentPage) renderMCPPane(cx *el.Context) el.Element {
 		el.Div().Grow().Child(p.mcpEndIn.Render(cx)),
 		kit.Button("添加 MCP", p.addMCPServer).Size(30).Render(cx),
 	)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 	if len(p.mcpList) == 0 {
 		list.Child(el.Text("暂无外部 MCP 服务器配置。添加后可持久化管理外部工具源。").TextSize(12).TextColor(theme.Muted).P(10))
 	}

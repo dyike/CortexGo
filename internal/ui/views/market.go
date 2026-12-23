@@ -552,7 +552,7 @@ func (p *MarketPage) renderNewsAndSentiment(cx *el.Context) el.Element {
 
 	// News filter + scrollable CLS telegraph list
 	kw := strings.ToLower(strings.TrimSpace(p.newsFilter.Value()))
-	newsList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Pr(4).Items(el.Stretch)
+	newsList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 	if len(p.newsItems) == 0 {
 		msg := "暂无快讯数据，请点击「刷新数据」"
 		if p.newsLoading {
@@ -672,7 +672,7 @@ func (p *MarketPage) renderSectorFlow(cx *el.Context) el.Element {
 
 	return el.Div().Grow().MinH(el.Dp(0)).Gap(12).Items(el.Stretch).Child(
 		bar,
-		el.Div().Grow().ScrollY().Row().Gap(12).Items(el.Start).Child(
+		el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Row().Gap(12).Items(el.Start).Child(
 			renderCol("主力净流入 Top 10", topIn, true),
 			renderCol("主力净流出 Top 10", topOut, false),
 		),
@@ -750,7 +750,7 @@ func (p *MarketPage) renderLHB(cx *el.Context) el.Element {
 		))
 	}
 
-	return el.Div().Grow().MinH(el.Dp(0)).ScrollY().Row().Gap(12).Items(el.Start).Child(lhbBox, hotBox)
+	return el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Row().Gap(12).Items(el.Start).Child(lhbBox, hotBox)
 }
 
 func (p *MarketPage) renderETF(cx *el.Context) el.Element {
@@ -767,7 +767,7 @@ func (p *MarketPage) renderETF(cx *el.Context) el.Element {
 			kit.Button("添加", p.addFundWatch).Variant(kit.ButtonSecondary).Size(30).Render(cx),
 		),
 	)
-	fundList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
+	fundList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(6).Items(el.Stretch)
 	for _, f := range p.fundEsts {
 		item := f
 		col := mc.DeltaColor(item.EstPct)
@@ -813,7 +813,7 @@ func (p *MarketPage) renderMacro(cx *el.Context) el.Element {
 	polCard := el.Div().Grow().MinH(el.Dp(0)).P(16).Gap(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text("部委政策新闻与宏观投资日历").TextSize(14).Bold(),
 	)
-	polList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
+	polList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(6).Items(el.Stretch)
 	for _, ev := range p.policyEvents {
 		item := ev
 		polList.Child(el.Div().Px(10).Py(8).Rounded(theme.RadiusSm).Bg(theme.Bg).Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).OnClick(func() {
@@ -857,7 +857,7 @@ func (p *MarketPage) renderScanner(cx *el.Context) el.Element {
 	)
 
 	box := el.Div().Grow().MinH(el.Dp(0)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(6).Items(el.Stretch)
 	if len(p.scanHits) == 0 {
 		msg := "点击「开始扫描」对核心活跃标的池执行多指标共振 / 神奇九转 / 背离 / MASS 反转扫描"
 		if p.scanning {

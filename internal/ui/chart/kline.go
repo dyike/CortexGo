@@ -172,6 +172,17 @@ func (k *KLineView) SetIntraday(pts []market.IntradayPoint, prevClose float64) {
 // Render renders the HUD readout bar + interactive 3-pane chart canvas.
 func (k *KLineView) Render(cx *el.Context) el.Element {
 	mc := ui.GetMarketColors(k.colorScheme)
+	empty := (k.isIntraday && len(k.intraday) == 0) || (!k.isIntraday && len(k.bars) == 0)
+	if empty {
+		msg := "暂无 K 线数据，请搜索或选择标的"
+		if k.isIntraday {
+			msg = "暂无分时数据，等待行情加载或切换标的"
+		}
+		return el.Div().Grow().MinH(el.Dp(260)).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).
+			Items(el.Center).Justify(el.Center).Child(
+			el.Text(msg).TextSize(12).TextColor(theme.Muted),
+		)
+	}
 	hud := k.renderHUD(mc)
 
 	canvas := el.Widget(core.Func(func(gtx core.C) core.D {
@@ -195,10 +206,10 @@ func (k *KLineView) Render(cx *el.Context) el.Element {
 }
 
 func (k *KLineView) renderHUD(mc ui.MarketColors) el.Element {
-	row := el.Div().Row().Items(el.Center).Gap(12).Px(4).Py(2)
+	row := el.Div().Row().Wrap().Items(el.Center).Gap(8).Px(4).Py(2)
 	if k.isIntraday {
 		if len(k.intraday) == 0 {
-			return row.Child(el.Text("暂无分时数据").TextSize(12).TextColor(theme.Muted))
+			return row.Child(el.Text("暂无分时数据").TextSize(11).MaxLines(1).TextColor(theme.Muted))
 		}
 		idx := len(k.intraday) - 1
 		if k.hovering && k.hoverIdx >= 0 && k.hoverIdx < len(k.intraday) {
@@ -210,15 +221,15 @@ func (k *KLineView) renderHUD(mc ui.MarketColors) el.Element {
 			pct = (p.Price - k.prevClose) / k.prevClose * 100
 		}
 		return row.Child(
-			el.Text(p.Time).TextSize(12).Mono().TextColor(theme.Muted),
-			el.Text(fmt.Sprintf("价 %.2f", p.Price)).TextSize(12).Mono().Bold().TextColor(mc.DeltaColor(pct)),
-			el.Text(fmt.Sprintf("%+.2f%%", pct)).TextSize(12).Mono().TextColor(mc.DeltaColor(pct)),
-			el.Text(fmt.Sprintf("均 %.2f", p.Avg)).TextSize(12).Mono().TextColor(mc.VWAP),
+			el.Text(p.Time).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(theme.Muted),
+			el.Text(fmt.Sprintf("价 %.2f", p.Price)).TextSize(11).Mono().Bold().MaxLines(1).NoShrink().TextColor(mc.DeltaColor(pct)),
+			el.Text(fmt.Sprintf("%+.2f%%", pct)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.DeltaColor(pct)),
+			el.Text(fmt.Sprintf("均 %.2f", p.Avg)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.VWAP),
 		)
 	}
 
 	if len(k.bars) == 0 {
-		return row.Child(el.Text("暂无 K 线数据，请搜索或选择标的").TextSize(12).TextColor(theme.Muted))
+		return row.Child(el.Text("暂无 K 线数据，请搜索或选择标的").TextSize(11).MaxLines(1).TextColor(theme.Muted))
 	}
 
 	start, end := k.visibleRange()
@@ -231,30 +242,35 @@ func (k *KLineView) renderHUD(mc ui.MarketColors) el.Element {
 	if b.ChangePct != 0 {
 		cDelta = mc.DeltaColor(b.ChangePct)
 	}
+	barTime := b.Time
+	if len(barTime) == 16 && barTime[4] == '-' && barTime[10] == ' ' {
+		// Compact "2026-12-22 23:45" -> "12-22 23:45" so the HUD stays on one crisp line
+		barTime = barTime[5:]
+	}
 
 	row.Child(
-		el.Text(b.Time).TextSize(12).Mono().TextColor(theme.Muted),
-		el.Text(fmt.Sprintf("开 %.2f", b.Open)).TextSize(12).Mono(),
-		el.Text(fmt.Sprintf("高 %.2f", b.High)).TextSize(12).Mono().TextColor(mc.Up),
-		el.Text(fmt.Sprintf("低 %.2f", b.Low)).TextSize(12).Mono().TextColor(mc.Down),
-		el.Text(fmt.Sprintf("收 %.2f", b.Close)).TextSize(12).Mono().Bold().TextColor(cDelta),
-		el.Text(fmt.Sprintf("%+.2f%%", b.ChangePct)).TextSize(12).Mono().TextColor(cDelta),
+		el.Text(barTime).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(theme.Muted),
+		el.Text(fmt.Sprintf("开 %.2f", b.Open)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(theme.Text),
+		el.Text(fmt.Sprintf("高 %.2f", b.High)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.Up),
+		el.Text(fmt.Sprintf("低 %.2f", b.Low)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.Down),
+		el.Text(fmt.Sprintf("收 %.2f", b.Close)).TextSize(11).Mono().Bold().MaxLines(1).NoShrink().TextColor(cDelta),
+		el.Text(fmt.Sprintf("%+.2f%%", b.ChangePct)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(cDelta),
 	)
 	if k.overlay == OverlayMA && barIdx < len(k.ind.MA5) {
 		if !math.IsNaN(k.ind.MA5[barIdx]) {
-			row.Child(el.Text(fmt.Sprintf("MA5 %.2f", k.ind.MA5[barIdx])).TextSize(11).Mono().TextColor(mc.MA5))
+			row.Child(el.Text(fmt.Sprintf("MA5 %.2f", k.ind.MA5[barIdx])).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.MA5))
 		}
 		if !math.IsNaN(k.ind.MA10[barIdx]) {
-			row.Child(el.Text(fmt.Sprintf("MA10 %.2f", k.ind.MA10[barIdx])).TextSize(11).Mono().TextColor(mc.MA10))
+			row.Child(el.Text(fmt.Sprintf("MA10 %.2f", k.ind.MA10[barIdx])).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.MA10))
 		}
 		if !math.IsNaN(k.ind.MA20[barIdx]) {
-			row.Child(el.Text(fmt.Sprintf("MA20 %.2f", k.ind.MA20[barIdx])).TextSize(11).Mono().TextColor(mc.MA20))
+			row.Child(el.Text(fmt.Sprintf("MA20 %.2f", k.ind.MA20[barIdx])).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.MA20))
 		}
 	} else if k.overlay == OverlayBOLL && barIdx < len(k.ind.BollMid) && !math.IsNaN(k.ind.BollMid[barIdx]) {
 		row.Child(
-			el.Text(fmt.Sprintf("UPPER %.2f", k.ind.BollUpper[barIdx])).TextSize(11).Mono().TextColor(mc.BollUp),
-			el.Text(fmt.Sprintf("MID %.2f", k.ind.BollMid[barIdx])).TextSize(11).Mono().TextColor(mc.BollMid),
-			el.Text(fmt.Sprintf("LOWER %.2f", k.ind.BollLower[barIdx])).TextSize(11).Mono().TextColor(mc.BollLo),
+			el.Text(fmt.Sprintf("UPPER %.2f", k.ind.BollUpper[barIdx])).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.BollUp),
+			el.Text(fmt.Sprintf("MID %.2f", k.ind.BollMid[barIdx])).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.BollMid),
+			el.Text(fmt.Sprintf("LOWER %.2f", k.ind.BollLower[barIdx])).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(mc.BollLo),
 		)
 	}
 	return row

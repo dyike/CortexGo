@@ -19,11 +19,15 @@ type mockFeed struct {
 	quotes map[string]QuoteSnapshot
 	bars   map[string][]market.KLineBar
 	status FeedStatus
+	onBars func()
 }
 
-func (m *mockFeed) Start(ctx context.Context, symbols []string) error         { return nil }
+func (m *mockFeed) Start(ctx context.Context, symbols []string) error {
+	m.status.Connected = true
+	return nil
+}
 func (m *mockFeed) UpdateSymbols(ctx context.Context, symbols []string) error { return nil }
-func (m *mockFeed) Stop()                                                     {}
+func (m *mockFeed) Stop()                                                     { m.status.Connected = false }
 func (m *mockFeed) OnUpdate(fn func(QuoteSnapshot))                           {}
 func (m *mockFeed) Status() FeedStatus                                        { return m.status }
 func (m *mockFeed) Snapshot(symbol string) (QuoteSnapshot, bool) {
@@ -39,8 +43,22 @@ func (m *mockFeed) AllSnapshots() map[string]QuoteSnapshot {
 	return out
 }
 func (m *mockFeed) Candlesticks(ctx context.Context, symbol string, period market.Period, count int) ([]market.KLineBar, error) {
+	if m.onBars != nil {
+		m.onBars()
+	}
 	c, _ := market.NormalizeSymbol(symbol)
 	return m.bars[c], nil
+}
+
+func (m *mockFeed) FetchBatchQuotes(ctx context.Context, symbols []string) ([]QuoteSnapshot, error) {
+	out := make([]QuoteSnapshot, 0, len(symbols))
+	for _, s := range symbols {
+		c, _ := market.NormalizeSymbol(s)
+		if q, ok := m.quotes[c]; ok {
+			out = append(out, q)
+		}
+	}
+	return out, nil
 }
 
 type mockAI struct {
@@ -111,6 +129,17 @@ func TestParseOpenAIResponsesSSE(t *testing.T) {
 	}
 	if streamed.Len() == 0 {
 		t.Fatalf("expected streamed deltas")
+	}
+
+	// Verify markdown-fenced JSON (```json ... ```) is parsed cleanly without errors
+	fencedSSE := strings.Join([]string{
+		`event: response.output_text.done`,
+		`data: {"type":"response.output_text.done","text":"` + "```json\\n" + `{\"action\":\"HOLD\",\"symbol\":\"\",\"notional_usd\":0,\"confidence\":0.7,\"reason\":\"观望\",\"monologue\":\"测试\"}\n` + "```" + `"}`,
+		``,
+	}, "\n")
+	res2, err := parseSSEResponse(strings.NewReader(fencedSSE), "deepseek-flash", nil)
+	if err != nil || res2.Decision.Action != "HOLD" {
+		t.Fatalf("expected fenced JSON to parse cleanly, got res=%+v err=%v", res2, err)
 	}
 }
 
@@ -204,7 +233,7 @@ func TestRestartRecoveryAndTradeAuditTrail(t *testing.T) {
 		t.Fatalf("open db1: %v", err)
 	}
 
-	now := time.Now()
+	now := time.Date(2026, 12, 18, 11, 0, 0, 0, newYork)
 	bars := make([]market.KLineBar, 25)
 	for i := range bars {
 		p := 125.0 + float64(i)*0.25
@@ -265,6 +294,7 @@ func TestRestartRecoveryAndTradeAuditTrail(t *testing.T) {
 	}
 
 	eng1 := NewEngineWithDeps(cfgMgr, db1, nil, feed, aiMock)
+	eng1.now = func() time.Time { return now }
 	dec, err := eng1.RunDecisionCycle(context.Background())
 	if err != nil {
 		t.Fatalf("RunDecisionCycle failed: %v", err)
@@ -291,6 +321,7 @@ func TestRestartRecoveryAndTradeAuditTrail(t *testing.T) {
 
 	eng2 := NewEngineWithDeps(cfgMgr, db2, nil, feed, aiMock)
 	defer eng2.Close()
+	eng2.now = func() time.Time { return now }
 
 	snapAfter := eng2.SnapshotState()
 	if !snapAfter.Cash.Equal(snapBefore.Cash) {
@@ -314,5 +345,652 @@ func TestRestartRecoveryAndTradeAuditTrail(t *testing.T) {
 	}
 	if !strings.Contains(audit.Decision.SnapshotJSON, `"NVDA"`) || !strings.Contains(audit.Decision.RawOutputJSON, `"BUY"`) {
 		t.Fatalf("audit payload missing market snapshot or raw output")
+	}
+	for _, want := range []string{`"session"`, `"benchmark"`, `"vwap"`, `"atr14"`, `"vol_ratio"`, `"risk"`} {
+		if !strings.Contains(audit.Decision.SnapshotJSON, want) {
+			t.Fatalf("snapshot payload missing %s: %s", want, audit.Decision.SnapshotJSON)
+		}
+	}
+}
+
+func TestMatcherMicrostructureAndDrawdownGuards(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	acc, err := db.GetOrCreateLiveAccount(storage.DefaultLiveAccountName, "100.000000", "usQQQ")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	newDec := func(side string) int64 {
+		id, err := db.InsertLiveDecision(storage.LiveDecision{
+			AccountID: acc.ID, Action: side, Symbol: "usNVDA", Status: "pending",
+		})
+		if err != nil {
+			t.Fatalf("insert decision: %v", err)
+		}
+		return id
+	}
+
+	now := time.Now()
+	matcher := NewMatcher(db, DefaultMatchConfig())
+	pool := map[string]bool{"usNVDA": true}
+
+	// 1. Crossed order book must be rejected
+	_, err = matcher.Execute(FillRequest{
+		AccountID:   acc.ID,
+		DecisionID:  newDec("BUY"),
+		Side:        "BUY",
+		Symbol:      "usNVDA",
+		NotionalUSD: decimal.NewFromInt(20),
+		Quote: QuoteSnapshot{
+			Symbol:     "usNVDA",
+			Last:       decimal.NewFromInt(130),
+			Bid1:       decimal.NewFromFloat(131.00),
+			Ask1:       decimal.NewFromFloat(130.50),
+			ReceivedAt: now,
+		},
+		TotalEquity: decimal.NewFromInt(100),
+		AllowedPool: pool,
+		Now:         now,
+	})
+	if err == nil || !strings.Contains(err.Error(), "盘口倒挂") {
+		t.Fatalf("expected crossed book rejection, got: %v", err)
+	}
+
+	// 2. Abnormal wide spread (>1.5%) must be rejected
+	_, err = matcher.Execute(FillRequest{
+		AccountID:   acc.ID,
+		DecisionID:  newDec("BUY"),
+		Side:        "BUY",
+		Symbol:      "usNVDA",
+		NotionalUSD: decimal.NewFromInt(20),
+		Quote: QuoteSnapshot{
+			Symbol:     "usNVDA",
+			Last:       decimal.NewFromInt(130),
+			Bid1:       decimal.NewFromFloat(128.00),
+			Ask1:       decimal.NewFromFloat(132.00),
+			ReceivedAt: now,
+		},
+		TotalEquity: decimal.NewFromInt(100),
+		AllowedPool: pool,
+		Now:         now,
+	})
+	if err == nil || !strings.Contains(err.Error(), "价差过大") {
+		t.Fatalf("expected wide spread rejection, got: %v", err)
+	}
+
+	// 3. Adverse price drift during LLM generation (>1.5% higher on BUY) must be rejected
+	_, err = matcher.Execute(FillRequest{
+		AccountID:   acc.ID,
+		DecisionID:  newDec("BUY"),
+		Side:        "BUY",
+		Symbol:      "usNVDA",
+		NotionalUSD: decimal.NewFromInt(20),
+		SignalPrice: decimal.NewFromFloat(130.00),
+		Quote: QuoteSnapshot{
+			Symbol:     "usNVDA",
+			Last:       decimal.NewFromFloat(132.50),
+			Bid1:       decimal.NewFromFloat(132.45),
+			Ask1:       decimal.NewFromFloat(132.55),
+			ReceivedAt: now,
+		},
+		TotalEquity: decimal.NewFromInt(100),
+		AllowedPool: pool,
+		Now:         now,
+	})
+	if err == nil || !strings.Contains(err.Error(), "追高保护") {
+		t.Fatalf("expected adverse drift rejection, got: %v", err)
+	}
+
+	// 4. Daily drawdown circuit breaker blocks BUY
+	_, err = matcher.Execute(FillRequest{
+		AccountID:        acc.ID,
+		DecisionID:       newDec("BUY"),
+		Side:             "BUY",
+		Symbol:           "usNVDA",
+		NotionalUSD:      decimal.NewFromInt(20),
+		DailyDrawdownPct: 5.5,
+		Quote: QuoteSnapshot{
+			Symbol:     "usNVDA",
+			Last:       decimal.NewFromFloat(130.00),
+			Bid1:       decimal.NewFromFloat(129.98),
+			Ask1:       decimal.NewFromFloat(130.02),
+			ReceivedAt: now,
+		},
+		TotalEquity: decimal.NewFromInt(94),
+		AllowedPool: pool,
+		Now:         now,
+	})
+	if err == nil || !strings.Contains(err.Error(), "日内回撤熔断") {
+		t.Fatalf("expected daily drawdown circuit breaker rejection, got: %v", err)
+	}
+
+	// 5. Normal BUY succeeds, then SELL succeeds even if removed from watchlist AND circuit breaker is active
+	_, err = matcher.Execute(FillRequest{
+		AccountID:   acc.ID,
+		DecisionID:  newDec("BUY"),
+		Side:        "BUY",
+		Symbol:      "usNVDA",
+		NotionalUSD: decimal.NewFromInt(25),
+		Quote: QuoteSnapshot{
+			Symbol:     "usNVDA",
+			Last:       decimal.NewFromFloat(130.00),
+			Bid1:       decimal.NewFromFloat(129.98),
+			Ask1:       decimal.NewFromFloat(130.02),
+			ReceivedAt: now,
+		},
+		TotalEquity: decimal.NewFromInt(100),
+		AllowedPool: pool,
+		Now:         now,
+	})
+	if err != nil {
+		t.Fatalf("expected valid BUY fill, got: %v", err)
+	}
+
+	sellTrade, err := matcher.Execute(FillRequest{
+		AccountID:        acc.ID,
+		DecisionID:       newDec("SELL"),
+		Side:             "SELL",
+		Symbol:           "usNVDA",
+		NotionalUSD:      decimal.NewFromInt(30),
+		DailyDrawdownPct: 6.2, // Circuit breaker active must NOT block de-risking SELL
+		Quote: QuoteSnapshot{
+			Symbol:     "usNVDA",
+			Last:       decimal.NewFromFloat(129.00),
+			Bid1:       decimal.NewFromFloat(128.98),
+			Ask1:       decimal.NewFromFloat(129.02),
+			ReceivedAt: now,
+		},
+		TotalEquity: decimal.NewFromInt(99),
+		AllowedPool: map[string]bool{"usAAPL": true}, // NVDA removed from watchlist
+		Now:         now,
+	})
+	if err != nil {
+		t.Fatalf("SELL on held position should bypass watchlist/circuit-breaker blocks, got: %v", err)
+	}
+	if sellTrade.Side != "SELL" {
+		t.Fatalf("expected SELL trade, got %s", sellTrade.Side)
+	}
+}
+
+type hookedAI struct {
+	dec      AIDecision
+	onDecide func()
+}
+
+func (h *hookedAI) Decide(ctx context.Context, systemPrompt, userPrompt string, onDelta func(string)) (DecisionResult, error) {
+	if h.onDecide != nil {
+		h.onDecide()
+	}
+	raw, _ := json.Marshal(h.dec)
+	return DecisionResult{Decision: h.dec, RawJSON: string(raw), Model: "test-model"}, nil
+}
+
+func TestFreshQuoteAtFillAndManualFlatten(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 18, 10, 30, 0, 0, newYork)
+	feed := &mockFeed{
+		status: FeedStatus{Connected: true, Subscribed: 2},
+		quotes: map[string]QuoteSnapshot{
+			"usNVDA": {
+				Symbol:     "usNVDA",
+				Last:       decimal.NewFromFloat(100.00),
+				Bid1:       decimal.NewFromFloat(99.98),
+				Ask1:       decimal.NewFromFloat(100.02),
+				QuoteTime:  now,
+				ReceivedAt: now,
+			},
+			"usQQQ": {
+				Symbol:     "usQQQ",
+				Last:       decimal.NewFromFloat(500.00),
+				QuoteTime:  now,
+				ReceivedAt: now,
+			},
+		},
+	}
+
+	// Simulate price spiking +3% while LLM is thinking -> adverse drift guard must reject using fresh quote
+	aiSpike := &hookedAI{
+		dec: AIDecision{Action: "BUY", Symbol: "NVDA", NotionalUSD: 20, Reason: "突破"},
+		onDecide: func() {
+			now = now.Add(8 * time.Second)
+			feed.quotes["usNVDA"] = QuoteSnapshot{
+				Symbol:     "usNVDA",
+				Last:       decimal.NewFromFloat(103.00),
+				Bid1:       decimal.NewFromFloat(102.98),
+				Ask1:       decimal.NewFromFloat(103.02),
+				QuoteTime:  now,
+				ReceivedAt: now,
+			}
+		},
+	}
+	eng := NewEngineWithDeps(cfgMgr, db, nil, feed, aiSpike)
+	defer eng.Close()
+	eng.now = func() time.Time { return now }
+
+	dec, err := eng.RunDecisionCycle(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if dec.Status != "rejected" || !strings.Contains(dec.RejectReason, "追高保护") {
+		t.Fatalf("expected adverse drift rejection using fresh post-LLM quote, got status=%s reason=%s", dec.Status, dec.RejectReason)
+	}
+
+	// Next cycle with steady quote fills cleanly, then manual FlattenPosition closes it
+	aiSteady := &hookedAI{
+		dec: AIDecision{Action: "BUY", Symbol: "NVDA", NotionalUSD: 25, Reason: "回踩确认"},
+	}
+	eng.aiClient = aiSteady
+	dec2, err := eng.RunDecisionCycle(context.Background())
+	if err != nil || dec2.Status != "filled" {
+		t.Fatalf("expected steady BUY fill, got err=%v status=%s reason=%s", err, dec2.Status, dec2.RejectReason)
+	}
+
+	tr, err := eng.FlattenPosition("usNVDA")
+	if err != nil {
+		t.Fatalf("FlattenPosition failed: %v", err)
+	}
+	if tr.Side != "SELL" {
+		t.Fatalf("expected SELL trade from flatten, got %s", tr.Side)
+	}
+	if snap := eng.SnapshotState(); len(snap.Positions) != 0 {
+		t.Fatalf("expected 0 positions after flatten, got %d", len(snap.Positions))
+	}
+}
+
+func TestDiscoveryRankingAndManualBuySell(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 18, 11, 15, 0, 0, newYork)
+	feed := &mockFeed{
+		status: FeedStatus{Connected: true, Subscribed: 3},
+		quotes: map[string]QuoteSnapshot{
+			"usQQQ": {
+				Symbol: "usQQQ", Last: decimal.NewFromFloat(492), PrevClose: decimal.NewFromFloat(500),
+				High: decimal.NewFromFloat(501), Low: decimal.NewFromFloat(491),
+				Turnover: decimal.NewFromFloat(2e9), QuoteTime: now, ReceivedAt: now,
+			},
+			"usXLE": {
+				Symbol: "usXLE", Last: decimal.NewFromFloat(62.00), PrevClose: decimal.NewFromFloat(60.50),
+				Bid1: decimal.NewFromFloat(61.99), Ask1: decimal.NewFromFloat(62.01),
+				High: decimal.NewFromFloat(62.10), Low: decimal.NewFromFloat(60.40),
+				Turnover: decimal.NewFromFloat(6e8), QuoteTime: now, ReceivedAt: now,
+			},
+			"usPSQ": {
+				Symbol: "usPSQ", Last: decimal.NewFromFloat(27.50), PrevClose: decimal.NewFromFloat(27.00),
+				Bid1: decimal.NewFromFloat(27.49), Ask1: decimal.NewFromFloat(27.51),
+				High: decimal.NewFromFloat(27.60), Low: decimal.NewFromFloat(27.00),
+				Turnover: decimal.NewFromFloat(1.5e8), QuoteTime: now, ReceivedAt: now,
+			},
+		},
+	}
+
+	eng := NewEngineWithDeps(cfgMgr, db, nil, feed, nil)
+	defer eng.Close()
+	eng.now = func() time.Time { return now }
+
+	items, err := eng.DiscoverOpportunities(context.Background(), 5)
+	if err != nil {
+		t.Fatalf("DiscoverOpportunities: %v", err)
+	}
+	if len(items) < 2 || items[0].Symbol != "usXLE" || items[0].Score > 100 {
+		t.Fatalf("unexpected discovery ranking: %+v", items)
+	}
+
+	trBuy, err := eng.ExecuteManualOrder("BUY", "usXLE", 20.0, "发现能源领涨试探")
+	if err != nil || trBuy.Side != "BUY" {
+		t.Fatalf("ExecuteManualOrder BUY failed: tr=%+v err=%v", trBuy, err)
+	}
+	trSell, err := eng.ExecuteManualOrder("SELL", "usXLE", 10.0, "部分止盈")
+	if err != nil || trSell.Side != "SELL" {
+		t.Fatalf("ExecuteManualOrder SELL failed: tr=%+v err=%v", trSell, err)
+	}
+	if snap := eng.SnapshotState(); len(snap.Positions) != 1 || len(snap.Trades) != 2 {
+		t.Fatalf("expected 1 remaining position and 2 trades, got pos=%d trades=%d", len(snap.Positions), len(snap.Trades))
+	}
+}
+
+type mockNews struct {
+	items []market.TelegraphItem
+}
+
+func (m *mockNews) Telegraph(ctx context.Context, count int) ([]market.TelegraphItem, error) {
+	return m.items, nil
+}
+
+type mockSentimentAI struct {
+	ext SentimentExtraction
+}
+
+func (m *mockSentimentAI) ExtractSentiment(ctx context.Context, systemPrompt, userPrompt string) (SentimentExtraction, error) {
+	return m.ext, nil
+}
+
+func TestSentimentAutoSelectionAndBearishFiltering(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 22, 11, 20, 0, 0, newYork)
+	feed := &mockFeed{
+		status: FeedStatus{Connected: true, Subscribed: 4},
+		quotes: map[string]QuoteSnapshot{
+			"usQQQ": {Symbol: "usQQQ", Last: decimal.NewFromFloat(667), PrevClose: decimal.NewFromFloat(678), Turnover: decimal.NewFromFloat(2e9), QuoteTime: now, ReceivedAt: now},
+			"usXOM": {Symbol: "usXOM", Last: decimal.NewFromFloat(159), PrevClose: decimal.NewFromFloat(155.5), Turnover: decimal.NewFromFloat(3e8), QuoteTime: now, ReceivedAt: now},
+			"usGOOGL": {Symbol: "usGOOGL", Last: decimal.NewFromFloat(290), PrevClose: decimal.NewFromFloat(288), Turnover: decimal.NewFromFloat(1.8e9), QuoteTime: now, ReceivedAt: now},
+			"usT":   {Symbol: "usT", Last: decimal.NewFromFloat(22), PrevClose: decimal.NewFromFloat(23), Turnover: decimal.NewFromFloat(2e8), QuoteTime: now, ReceivedAt: now},
+		},
+	}
+
+	eng := NewEngineWithDeps(cfgMgr, db, nil, feed, nil)
+	defer eng.Close()
+	eng.now = func() time.Time { return now }
+	eng.newsProvider = &mockNews{items: []market.TelegraphItem{
+		{Time: "00:03:53", Source: "财联社", Title: "谷歌与通用汽车合作", Content: "谷歌与通用汽车合作推进云与Gemini"},
+		{Time: "23:55:43", Source: "财联社", Title: "AT&T遭罚7500万美元", Content: "AT&T将支付7500万美元与FCC和解"},
+		{Time: "23:42:26", Source: "财联社", Title: "中东局势升级原油走强", Content: "红海局势升温推升原油与能源股"},
+	}}
+	eng.sentimentClient = &mockSentimentAI{ext: SentimentExtraction{
+		MarketRegime: "risk_off",
+		Summary:      "地缘升温推升能源避险，科技分化，谷歌获车企合作催化",
+		Picks: []SentimentPickRaw{
+			{Symbol: "XOM", Direction: "HEDGE", SentimentScore: 86, Catalyst: "中东局势升级推升油价与能源板块", NewsTime: "23:42:26"},
+			{Symbol: "GOOGL", Direction: "BULLISH", SentimentScore: 80, Catalyst: "与通用汽车合作部署谷歌云与Gemini", NewsTime: "00:03:53"},
+			{Symbol: "T", Direction: "BEARISH", SentimentScore: 78, Catalyst: "遭FCC处罚7500万美元", NewsTime: "23:55:43"},
+		},
+	}}
+
+	rep, err := eng.RunSentimentSelection(context.Background(), true)
+	if err != nil {
+		t.Fatalf("RunSentimentSelection: %v", err)
+	}
+	if len(rep.PromotedSymbols) != 2 {
+		t.Fatalf("expected 2 promoted bullish/hedge symbols (XOM, GOOGL), got: %v", rep.PromotedSymbols)
+	}
+	// Bearish symbol T must NOT be promoted to watchlist
+	for _, s := range cfgMgr.Get().LiveWatchlist {
+		if s == "usT" {
+			t.Fatalf("bearish symbol usT should never be auto-promoted")
+		}
+	}
+	snap := eng.SnapshotState()
+	if snap.Sentiment.Summary == "" || len(snap.Sentiment.Picks) != 3 {
+		t.Fatalf("expected sentiment report in snapshot, got %+v", snap.Sentiment)
+	}
+}
+
+type mockBroker struct {
+	info      BrokerAccountInfo
+	submitted []BrokerOrderRequest
+}
+
+func (m *mockBroker) AccountInfo(ctx context.Context) (BrokerAccountInfo, error) {
+	return m.info, nil
+}
+
+func (m *mockBroker) SubmitMarketableLimit(ctx context.Context, req BrokerOrderRequest) (BrokerOrderResult, error) {
+	m.submitted = append(m.submitted, req)
+	if m.info.Positions == nil {
+		m.info.Positions = make(map[string]decimal.Decimal)
+	}
+	qtyDec := decimal.NewFromInt(int64(req.Quantity))
+	if req.Side == "BUY" {
+		m.info.AvailableCash = m.info.AvailableCash.Sub(qtyDec.Mul(req.LimitPrice))
+		m.info.Positions[req.Symbol] = m.info.Positions[req.Symbol].Add(qtyDec)
+	} else {
+		m.info.AvailableCash = m.info.AvailableCash.Add(qtyDec.Mul(req.LimitPrice))
+		m.info.Positions[req.Symbol] = m.info.Positions[req.Symbol].Sub(qtyDec)
+	}
+	return BrokerOrderResult{
+		OrderID:       "LB-TEST-001",
+		Status:        "filled",
+		ExecutedQty:   req.Quantity,
+		ExecutedPrice: req.LimitPrice,
+		FeeUSD:        decimal.NewFromFloat(0.02),
+	}, nil
+}
+
+func (m *mockBroker) Close() {}
+
+func TestLongbridgeModeStrictBudgetCap(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Broker has $2,000 USD available, but user strictly caps CortexGo to $100 USD!
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveExecutionMode = config.LiveModeLongbridge
+		c.LiveMaxBudgetUSD = 100.0
+		c.LiveMaxPositionPct = 60.0
+		c.LiveWatchlist = []string{"usPSQ", "usNVDA"}
+	})
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 22, 11, 30, 0, 0, newYork)
+	feed := &mockFeed{
+		status: FeedStatus{Connected: true, Subscribed: 3},
+		quotes: map[string]QuoteSnapshot{
+			"usPSQ":  {Symbol: "usPSQ", Last: decimal.NewFromFloat(27.20), Bid1: decimal.NewFromFloat(27.19), Ask1: decimal.NewFromFloat(27.21), QuoteTime: now, ReceivedAt: now},
+			"usNVDA": {Symbol: "usNVDA", Last: decimal.NewFromFloat(135.00), Bid1: decimal.NewFromFloat(134.98), Ask1: decimal.NewFromFloat(135.02), QuoteTime: now, ReceivedAt: now},
+			"usAAPL": {Symbol: "usAAPL", Last: decimal.NewFromFloat(340.00), Bid1: decimal.NewFromFloat(339.95), Ask1: decimal.NewFromFloat(340.05), QuoteTime: now, ReceivedAt: now},
+			"usQQQ":  {Symbol: "usQQQ", Last: decimal.NewFromFloat(665.00), QuoteTime: now, ReceivedAt: now},
+		},
+	}
+	broker := &mockBroker{
+		info: BrokerAccountInfo{
+			Connected:     true,
+			Channel:       "lb_papertrading",
+			Currency:      "USD",
+			AvailableCash: decimal.NewFromInt(2000),
+			NetAssets:     decimal.NewFromInt(2000),
+			Positions:     map[string]decimal.Decimal{"usAAPL": decimal.NewFromInt(10)}, // user's unrelated manual holding
+		},
+	}
+
+	eng := NewEngineWithDeps(cfgMgr, db, nil, feed, nil)
+	defer eng.Close()
+	eng.broker = broker
+	eng.now = func() time.Time { return now }
+
+	// 1. Requesting $120 must be blocked by the $100 budget cap even though broker has $2,000!
+	if _, err := eng.ExecuteManualOrder("BUY", "usPSQ", 120.0, "test over cap"); err == nil || !strings.Contains(err.Error(), "交易上限风控") {
+		t.Fatalf("expected budget cap rejection for $120 > $100, got: %v", err)
+	}
+	if len(broker.submitted) != 0 {
+		t.Fatalf("expected 0 broker orders sent on over-cap rejection, got %d", len(broker.submitted))
+	}
+
+	// 2. Requesting $50 of NVDA ($135/share) must be blocked (cannot buy 1 whole share within $50)
+	if _, err := eng.ExecuteManualOrder("BUY", "usNVDA", 50.0, "test whole share"); err == nil || !strings.Contains(err.Error(), "至少 1 股") {
+		t.Fatalf("expected whole-share rejection for NVDA, got: %v", err)
+	}
+
+	// 3. Buying $55 of PSQ ($27.21/share) -> buys 2 whole shares ($54.44 + fee) within $100 cap
+	trBuy, err := eng.ExecuteManualOrder("BUY", "usPSQ", 55.0, "buy 2 shares PSQ")
+	if err != nil {
+		t.Fatalf("valid Longbridge BUY failed: %v", err)
+	}
+	if len(broker.submitted) != 1 || broker.submitted[0].Quantity != 2 {
+		t.Fatalf("expected 1 broker BUY order of 2 shares, got %+v", broker.submitted)
+	}
+	if trBuy.Shares != "2.000000" {
+		t.Fatalf("expected 2.000000 shares recorded, got %s", trBuy.Shares)
+	}
+
+	// 4. Attempting to buy another $55 ($54.46 + $55 > $100 cap) MUST be blocked despite $1,945 remaining on broker!
+	if _, err := eng.ExecuteManualOrder("BUY", "usPSQ", 55.0, "second buy exceeding $100 cap"); err == nil || !strings.Contains(err.Error(), "交易上限风控") {
+		t.Fatalf("expected budget cap rejection on cumulative spend > $100, got: %v", err)
+	}
+
+	// 5. Cannot sell user's unrelated manual AAPL holding on broker!
+	if _, err := eng.ExecuteManualOrder("SELL", "usAAPL", 100.0, "must not touch user AAPL"); err == nil || !strings.Contains(err.Error(), "未持有") {
+		t.Fatalf("expected rejection selling unmanaged broker holding, got: %v", err)
+	}
+
+	// 6. Selling 1 share of managed PSQ succeeds via broker
+	trSell, err := eng.ExecuteManualOrder("SELL", "usPSQ", 28.0, "partial sell 1 share")
+	if err != nil || trSell.Shares != "1.000000" {
+		t.Fatalf("expected SELL of 1 share PSQ, got tr=%+v err=%v", trSell, err)
+	}
+
+	// 7. Switching back to local mode isolates the two ledgers cleanly
+	_ = cfgMgr.Update(func(c *config.Config) { c.LiveExecutionMode = config.LiveModeLocal })
+	eng.RefreshMode()
+	localSnap := eng.SnapshotState()
+	if localSnap.ExecutionMode != config.LiveModeLocal || len(localSnap.Positions) != 0 {
+		t.Fatalf("expected isolated empty local ledger, got mode=%s pos=%d", localSnap.ExecutionMode, len(localSnap.Positions))
+	}
+}
+
+func TestRoundHKTick(t *testing.T) {
+	cases := []struct {
+		price   string
+		roundUp bool
+		want    string
+	}{
+		{"2.691", true, "2.700"},    // 0.5-10 tier: 0.01 tick
+		{"2.699", false, "2.690"},   // 0.5-10 tier: 0.01 tick
+		{"18.23", true, "18.240"},   // 10-20 tier: 0.02 tick
+		{"18.23", false, "18.220"},  // 10-20 tier: 0.02 tick
+		{"81.53", true, "81.550"},   // 20-100 tier: 0.05 tick
+		{"81.53", false, "81.500"},  // 20-100 tier: 0.05 tick
+		{"150.12", true, "150.200"}, // 100-200 tier: 0.10 tick
+		{"344.65", true, "344.800"}, // 200-500 tier: 0.20 tick
+		{"344.65", false, "344.600"},
+	}
+	for _, tc := range cases {
+		p, _ := decimal.NewFromString(tc.price)
+		got := roundHKTick(p, tc.roundUp).StringFixed(3)
+		if got != tc.want {
+			t.Errorf("roundHKTick(%s, %v) = %s, want %s", tc.price, tc.roundUp, got, tc.want)
+		}
+	}
+}
+
+type mockHKFeed struct {
+	mockFeed
+	lots map[string]int64
+}
+
+func (f *mockHKFeed) LotSize(_ context.Context, symbol string) int64 {
+	if lot, ok := f.lots[symbol]; ok && lot > 0 {
+		return lot
+	}
+	return 100
+}
+
+func TestHKLongbridgeBoardLotAndBudgetCap(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Paper account has HK$1,000,000, strictly capped to HK$50,000 with 35% single-position limit (HK$17,500)
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveMarket = config.LiveMarketHK
+		c.LiveExecutionMode = config.LiveModeLongbridge
+		c.LiveHKMaxBudgetHKD = 50000.0
+		c.LiveMaxPositionPct = 35.0
+		c.LiveHKWatchlist = []string{"hk00700", "hk09988", "hk03033"}
+	})
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 23, 10, 15, 0, 0, hongKong)
+	feed := &mockHKFeed{
+		mockFeed: mockFeed{
+			status: FeedStatus{Connected: true, Subscribed: 4},
+			quotes: map[string]QuoteSnapshot{
+				"hk00700": {Symbol: "hk00700", Last: decimal.NewFromFloat(344.60), Bid1: decimal.NewFromFloat(344.40), Ask1: decimal.NewFromFloat(344.60), QuoteTime: now, ReceivedAt: now},
+				"hk09988": {Symbol: "hk09988", Last: decimal.NewFromFloat(81.50), Bid1: decimal.NewFromFloat(81.45), Ask1: decimal.NewFromFloat(81.50), QuoteTime: now, ReceivedAt: now},
+				"hk03033": {Symbol: "hk03033", Last: decimal.NewFromFloat(3.49), Bid1: decimal.NewFromFloat(3.48), Ask1: decimal.NewFromFloat(3.49), QuoteTime: now, ReceivedAt: now},
+				"hk02800": {Symbol: "hk02800", Last: decimal.NewFromFloat(22.44), QuoteTime: now, ReceivedAt: now},
+			},
+		},
+		lots: map[string]int64{
+			"hk00700": 100,
+			"hk09988": 100,
+			"hk03033": 200,
+		},
+	}
+	broker := &mockBroker{
+		info: BrokerAccountInfo{
+			Connected:     true,
+			Channel:       "lb_papertrading",
+			Currency:      "HKD",
+			AvailableCash: decimal.NewFromInt(1000000),
+			NetAssets:     decimal.NewFromInt(1000000),
+			Positions:     map[string]decimal.Decimal{},
+		},
+	}
+
+	eng := NewEngineWithDeps(cfgMgr, db, nil, feed, nil)
+	defer eng.Close()
+	eng.broker = broker
+	eng.now = func() time.Time { return now }
+
+	// 1. Buying 1 lot of 00700.HK (~HK$34,460) exceeds 35% single-position limit (HK$17,500) -> rejected!
+	if _, err := eng.ExecuteManualOrder("BUY", "hk00700", 35000.0, "over single pos cap"); err == nil {
+		t.Fatalf("expected rejection for 00700.HK 1-lot exceeding 35%% single position cap")
+	}
+
+	// 2. Buying HK$10,000 of 09988.HK (lot=100, ~HK$8,155/lot) -> rounds cleanly to exactly 100 shares (1 lot)
+	trBuy, err := eng.ExecuteManualOrder("BUY", "hk09988", 10000.0, "buy 1 lot 9988")
+	if err != nil {
+		t.Fatalf("valid HK board-lot BUY failed: %v", err)
+	}
+	if len(broker.submitted) != 1 || broker.submitted[0].Quantity != 100 {
+		t.Fatalf("expected 1 broker BUY order of 100 shares (1 lot), got %+v", broker.submitted)
+	}
+	if trBuy.Shares != "100.000000" {
+		t.Fatalf("expected 100.000000 shares, got %s", trBuy.Shares)
+	}
+
+	// 3. Requesting HK$60,000 (> HK$50,000 cap) -> strictly blocked despite HK$1,000,000 broker cash!
+	if _, err := eng.ExecuteManualOrder("BUY", "hk03033", 60000.0, "over HK budget cap"); err == nil || !strings.Contains(err.Error(), "交易上限风控") {
+		t.Fatalf("expected HK budget cap rejection, got: %v", err)
+	}
+
+	// 4. Selling 09988.HK flattens exact 100 shares (1 board lot)
+	trSell, err := eng.FlattenPosition("hk09988")
+	if err != nil || trSell.Shares != "100.000000" {
+		t.Fatalf("expected HK flatten of 100 shares, got tr=%+v err=%v", trSell, err)
 	}
 }

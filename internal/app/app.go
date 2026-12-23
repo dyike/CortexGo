@@ -51,6 +51,7 @@ type App struct {
 
 // New constructs and wires the CortexGo application.
 func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App {
+	el.SetScrollbarDefault(el.ScrollbarScrolling)
 	ui.RegisterThemes()
 	ui.ApplyTheme(cfgMgr.Get().Theme)
 
@@ -118,10 +119,13 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 	}, toast)
 	a.monitorPg = views.NewMonitorPage(cfgMgr, db, marketSvc, a.monitorEng, openKLine, toast)
 	a.tradingPg = views.NewTradingPage(cfgMgr, db, marketSvc, openKLine, toast)
-	a.livePg = views.NewLiveTradePage(cfgMgr, a.liveEng, toast)
-	a.settings = views.NewSettingsPage(cfgMgr, nil, a.agent.RefreshModels, toast)
+	a.livePg = views.NewLiveTradePage(cfgMgr, a.liveEng, a.OpenSettingsSection, toast)
+	a.settings = views.NewSettingsPage(cfgMgr, nil, func() {
+		a.agent.RefreshModels()
+		a.liveEng.RefreshMode()
+	}, toast)
 	a.settingsDlg = kit.Dialog("").
-		Width(780).
+		Width(840).
 		Overlay(true).
 		OverlayClosable(true).
 		CloseButton(false).
@@ -137,7 +141,7 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 					Child(kit.Icon(kit.IconClose).Size(15).Color(theme.Muted).Render(cx)),
 			)
 			return el.Div().H(el.Dp(510)).Items(el.Stretch).Child(
-				el.Div().ID("settings-focus-anchor").Absolute().W(el.Dp(1)).H(el.Dp(1)).Focusable(true).FocusStyle(func(s *el.Style) {}),
+				el.Div().ID("settings-focus-anchor").Absolute().W(el.Dp(1)).H(el.Dp(1)).Opacity(0).Focusable(true).FocusStyle(func(s *el.Style) {}),
 				header,
 				el.Div().Grow().MinH(el.Dp(0)).Items(el.Stretch).Child(a.settings.Render(cx)),
 			)
@@ -269,7 +273,7 @@ func (a *App) buildShell() *kit.AppShellView {
 	shell.Page(kit.AppPage{
 		ID:     "livetrade",
 		Title:  "AI 直播间",
-		Icon:   kit.IconStar,
+		Icon:   kit.IconClock,
 		Fill:   true,
 		Create: func() el.View { return a.livePg },
 	})
@@ -363,7 +367,7 @@ func (a *App) buildCommandPalette() *kit.CommandView {
 			{Title: "前往 · AI 投研", Group: "导航", Shortcut: "⌘4", Icon: kit.IconFile, Action: func() { a.shell.SetValue("agent") }},
 			{Title: "前往 · 监控复盘", Group: "导航", Shortcut: "⌘5", Icon: kit.IconBell, Action: func() { a.shell.SetValue("monitor") }},
 			{Title: "前往 · 模拟风控", Group: "导航", Shortcut: "⌘6", Icon: kit.IconCheck, Action: func() { a.shell.SetValue("trading") }},
-			{Title: "前往 · AI 直播间", Group: "导航", Shortcut: "⌘7", Icon: kit.IconStar, Action: func() { a.shell.SetValue("livetrade") }},
+			{Title: "前往 · AI 直播间", Group: "导航", Shortcut: "⌘7", Icon: kit.IconClock, Action: func() { a.shell.SetValue("livetrade") }},
 			{Title: "打开偏好设置", Group: "导航", Shortcut: "⌘,", Icon: kit.IconSettings, Action: a.OpenSettings},
 		}
 	}

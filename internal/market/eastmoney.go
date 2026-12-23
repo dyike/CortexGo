@@ -7,7 +7,35 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
+
+var usEastMoneySecIDCache sync.Map // canonical ("usO") -> resolved secid ("106.O")
+
+func eastMoneySecIDCandidates(canonical string) []string {
+	primary := ToEastMoneySecID(canonical)
+	lower := strings.ToLower(canonical)
+	if !strings.HasPrefix(lower, "us") {
+		return []string{primary}
+	}
+	code := strings.ToUpper(canonical[2:])
+	if code == "" || code == "IXIC" {
+		return []string{primary}
+	}
+	all := []string{"105." + code, "106." + code, "107." + code}
+	if cached, ok := usEastMoneySecIDCache.Load(canonical); ok {
+		if cid, ok2 := cached.(string); ok2 && cid != "" {
+			out := []string{cid}
+			for _, s := range all {
+				if s != cid {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+	}
+	return all
+}
 
 // FetchEastMoneyKLine fetches K-line bars (supports 5m, 15m, 60m, day, week, month) from EastMoney.
 func FetchEastMoneyKLine(ctx context.Context, client *http.Client, canonical string, period Period, adjust Adjust, count int) ([]KLineBar, error) {
@@ -37,44 +65,62 @@ func FetchEastMoneyKLine(ctx context.Context, client *http.Client, canonical str
 		fqt = "0"
 	}
 
-	secid := ToEastMoneySecID(canonical)
-	params := url.Values{
-		"secid":   {secid},
-		"fields1": {"f1,f2,f3,f4,f5,f6"},
-		"fields2": {"f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"},
-		"klt":     {klt},
-		"fqt":     {fqt},
-		"end":     {"20500101"},
-		"lmt":     {fmt.Sprintf("%d", count)},
-	}
-	reqURL := "https://push2his.eastmoney.com/api/qt/stock/kline/get?" + params.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
-	req.Header.Set("Referer", "https://quote.eastmoney.com/")
+	candidates := eastMoneySecIDCandidates(canonical)
+	var klines []string
+	var lastErr error
+	for _, secid := range candidates {
+		params := url.Values{
+			"secid":   {secid},
+			"fields1": {"f1,f2,f3,f4,f5,f6"},
+			"fields2": {"f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"},
+			"klt":     {klt},
+			"fqt":     {fqt},
+			"end":     {"20500101"},
+			"lmt":     {fmt.Sprintf("%d", count)},
+		}
+		reqURL := "https://push2his.eastmoney.com/api/qt/stock/kline/get?" + params.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Close = true
+		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+		req.Header.Set("Referer", "https://quote.eastmoney.com/")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var payload struct {
+			Data *struct {
+				KLines []string `json:"klines"`
+			} `json:"data"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if decErr != nil {
+			lastErr = decErr
+			continue
+		}
+		if payload.Data != nil && len(payload.Data.KLines) > 0 {
+			klines = payload.Data.KLines
+			if len(candidates) > 1 {
+				usEastMoneySecIDCache.Store(canonical, secid)
+			}
+			break
+		}
 	}
-	defer resp.Body.Close()
-
-	var payload struct {
-		Data *struct {
-			KLines []string `json:"klines"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	if payload.Data == nil || len(payload.Data.KLines) == 0 {
+	if len(klines) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
 		return nil, fmt.Errorf("eastmoney returned no kline data for %s", canonical)
 	}
 
-	bars := make([]KLineBar, 0, len(payload.Data.KLines))
-	for _, row := range payload.Data.KLines {
+	bars := make([]KLineBar, 0, len(klines))
+	for _, row := range klines {
 		parts := strings.Split(row, ",")
 		if len(parts) < 9 {
 			continue

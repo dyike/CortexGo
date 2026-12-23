@@ -14,6 +14,11 @@ import (
 	"github.com/dyike/CortexGo/internal/market"
 )
 
+type cachedBars struct {
+	bars      []market.KLineBar
+	fetchedAt time.Time
+}
+
 // LongbridgeFeed streams real-time quotes and depth from Longbridge OpenAPI
 // with automatic reconnect, initial snapshot pull, and historical candlestick backfill.
 type LongbridgeFeed struct {
@@ -23,6 +28,8 @@ type LongbridgeFeed struct {
 	qctx      *lbquote.QuoteContext
 	symbols   []string // canonical symbols
 	quotes    map[string]QuoteSnapshot
+	barCache  map[string]cachedBars
+	lotCache  sync.Map // canonical symbol -> int64 board lot size
 	status    FeedStatus
 	listeners []func(QuoteSnapshot)
 
@@ -33,9 +40,10 @@ type LongbridgeFeed struct {
 // NewLongbridgeFeed constructs a Longbridge OpenAPI market data feed.
 func NewLongbridgeFeed(cfgMgr *config.Manager) *LongbridgeFeed {
 	return &LongbridgeFeed{
-		cfgMgr: cfgMgr,
-		quotes: make(map[string]QuoteSnapshot),
-		status: FeedStatus{Provider: "Longbridge OpenAPI"},
+		cfgMgr:   cfgMgr,
+		quotes:   make(map[string]QuoteSnapshot),
+		barCache: make(map[string]cachedBars),
+		status:   FeedStatus{Provider: "Longbridge OpenAPI"},
 	}
 }
 
@@ -84,20 +92,26 @@ func (f *LongbridgeFeed) AllSnapshots() map[string]QuoteSnapshot {
 
 // Start connects to Longbridge OpenAPI and starts the reconnect supervisor loop.
 func (f *LongbridgeFeed) Start(ctx context.Context, symbols []string) error {
-	f.Stop()
+	f.runMu.Lock()
+	if f.cancel != nil {
+		f.cancel()
+		f.cancel = nil
+	}
+	f.closeActiveConn()
 
 	f.mu.Lock()
 	f.symbols = dedupeCanonical(symbols)
 	f.mu.Unlock()
 
 	runCtx, cancel := context.WithCancel(ctx)
-	f.runMu.Lock()
 	f.cancel = cancel
 	f.runMu.Unlock()
 
 	if err := f.connectAndSubscribe(runCtx); err != nil {
-		// Start background reconnect loop even if initial connect fails
-		go f.superviseLoop(runCtx)
+		// Only start reconnect loop if this Start was not already cancelled/superseded.
+		if runCtx.Err() == nil {
+			go f.superviseLoop(runCtx)
+		}
 		return err
 	}
 	go f.superviseLoop(runCtx)
@@ -111,16 +125,20 @@ func (f *LongbridgeFeed) Stop() {
 		f.cancel()
 		f.cancel = nil
 	}
+	f.closeActiveConn()
 	f.runMu.Unlock()
+}
 
+func (f *LongbridgeFeed) closeActiveConn() {
 	f.mu.Lock()
-	if f.qctx != nil {
-		_ = f.qctx.Close()
-		f.qctx = nil
-	}
+	old := f.qctx
+	f.qctx = nil
 	f.status.Connected = false
 	f.status.Subscribed = 0
 	f.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 }
 
 // UpdateSymbols updates the subscribed watchlist symbols on a live connection.
@@ -138,9 +156,10 @@ func (f *LongbridgeFeed) UpdateSymbols(ctx context.Context, symbols []string) er
 	if len(lbSyms) == 0 {
 		return nil
 	}
-	if err := qctx.Subscribe(ctx, lbSyms, []lbquote.SubType{lbquote.SubTypeQuote, lbquote.SubTypeDepth}, true); err != nil {
+	if err := subscribeWithFallback(ctx, qctx, lbSyms); err != nil {
 		return err
 	}
+	f.loadLotSizes(ctx, qctx, lbSyms)
 	f.pullInitialSnapshots(ctx, qctx, lbSyms)
 	f.mu.Lock()
 	f.status.Subscribed = len(lbSyms)
@@ -207,6 +226,10 @@ func (f *LongbridgeFeed) connectAndSubscribe(ctx context.Context) error {
 		f.setError(fmt.Errorf("初始化长桥配置失败: %w", err))
 		return err
 	}
+	// Longbridge SDK defaults ReadQueueSize to 16, which immediately overflows during
+	// active US market hours (9+ symbols × Quote+Depth) and drops Subscribe RPC ACKs!
+	lbCfg.ReadQueueSize = 2048
+	lbCfg.WriteQueueSize = 256
 
 	qctx, err := lbquote.NewFromCfg(lbCfg)
 	if err != nil {
@@ -214,38 +237,126 @@ func (f *LongbridgeFeed) connectAndSubscribe(ctx context.Context) error {
 		return err
 	}
 
-	qctx.OnQuote(f.handlePushQuote)
-	qctx.OnDepth(f.handlePushDepth)
+	qctx.OnQuote(func(ev *lbquote.PushQuote) { f.handlePushQuote(qctx, ev) })
+	qctx.OnDepth(func(ev *lbquote.PushDepth) { f.handlePushDepth(qctx, ev) })
 
 	f.mu.Lock()
-	if f.qctx != nil {
-		_ = f.qctx.Close()
+	if ctx.Err() != nil {
+		f.mu.Unlock()
+		_ = qctx.Close()
+		return ctx.Err()
 	}
+	old := f.qctx
 	f.qctx = qctx
 	syms := append([]string{}, f.symbols...)
 	f.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 
 	lbSyms := toLongbridgeList(syms)
 	if len(lbSyms) > 0 {
+		// Load board lot sizes (essential for HKEX whole-lot order validation)
+		lotCtx, lotCancel := context.WithTimeout(ctx, 8*time.Second)
+		f.loadLotSizes(lotCtx, qctx, lbSyms)
+		lotCancel()
+
+		// Pull REST snapshots BEFORE subscribing so PrevClose/Open/High/Low are populated
+		// before the very first PushQuote (which omits PrevClose) arrives.
+		pullCtx, pullCancel := context.WithTimeout(ctx, 10*time.Second)
+		f.pullInitialSnapshots(pullCtx, qctx, lbSyms)
+		pullCancel()
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		subCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err = qctx.Subscribe(subCtx, lbSyms, []lbquote.SubType{lbquote.SubTypeQuote, lbquote.SubTypeDepth}, true)
+		err = subscribeWithFallback(subCtx, qctx, lbSyms)
 		cancel()
 		if err != nil {
 			f.setError(fmt.Errorf("订阅长桥实时行情失败: %w", err))
 			return err
 		}
-		pullCtx, pullCancel := context.WithTimeout(ctx, 10*time.Second)
-		f.pullInitialSnapshots(pullCtx, qctx, lbSyms)
-		pullCancel()
 	}
 
 	f.mu.Lock()
+	if ctx.Err() != nil || f.qctx != qctx {
+		f.mu.Unlock()
+		return context.Canceled
+	}
 	f.status.Connected = true
 	f.status.LastError = ""
 	f.status.LastMessageAt = time.Now()
 	f.status.Subscribed = len(lbSyms)
 	f.mu.Unlock()
 	return nil
+}
+
+// subscribeWithFallback subscribes to Quote+Depth first, gracefully falling back to
+// Quote-only for Longbridge accounts without Level-2 depth permission.
+// isFirstPush is false because pullInitialSnapshots already fetches full REST quotes
+// (including PrevClose), avoiding a burst of push packets that competes with Subscribe ACKs.
+func subscribeWithFallback(ctx context.Context, qctx *lbquote.QuoteContext, lbSyms []string) error {
+	err := qctx.Subscribe(ctx, lbSyms, []lbquote.SubType{lbquote.SubTypeQuote, lbquote.SubTypeDepth}, false)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	if fbErr := qctx.Subscribe(ctx, lbSyms, []lbquote.SubType{lbquote.SubTypeQuote}, false); fbErr == nil {
+		return nil
+	}
+	return err
+}
+
+// LotSizeProvider is an optional feed capability returning the exchange board lot size
+// (1 for US equities, e.g. 100/200/500 for HKEX equities/ETFs).
+type LotSizeProvider interface {
+	LotSize(ctx context.Context, symbol string) int64
+}
+
+func (f *LongbridgeFeed) loadLotSizes(ctx context.Context, qctx *lbquote.QuoteContext, lbSyms []string) {
+	if qctx == nil || len(lbSyms) == 0 {
+		return
+	}
+	infos, err := qctx.StaticInfo(ctx, lbSyms)
+	if err != nil {
+		return
+	}
+	for _, info := range infos {
+		if info == nil || info.Symbol == "" || info.LotSize <= 0 {
+			continue
+		}
+		canon := FromLongbridgeSymbol(info.Symbol)
+		f.lotCache.Store(canon, int64(info.LotSize))
+	}
+}
+
+// LotSize returns the board lot size for symbol (cached from Longbridge StaticInfo).
+func (f *LongbridgeFeed) LotSize(ctx context.Context, symbol string) int64 {
+	canon, mkt := market.NormalizeSymbol(symbol)
+	if mkt != market.MarketHK {
+		return 1
+	}
+	if v, ok := f.lotCache.Load(canon); ok {
+		if lot, ok2 := v.(int64); ok2 && lot > 0 {
+			return lot
+		}
+	}
+	f.mu.RLock()
+	qctx := f.qctx
+	f.mu.RUnlock()
+	if qctx != nil {
+		f.loadLotSizes(ctx, qctx, []string{ToLongbridgeSymbol(canon)})
+		if v, ok := f.lotCache.Load(canon); ok {
+			if lot, ok2 := v.(int64); ok2 && lot > 0 {
+				return lot
+			}
+		}
+	}
+	return 100
 }
 
 func (f *LongbridgeFeed) pullInitialSnapshots(ctx context.Context, qctx *lbquote.QuoteContext, lbSyms []string) {
@@ -264,6 +375,10 @@ func (f *LongbridgeFeed) pullInitialSnapshots(ctx context.Context, qctx *lbquote
 		}
 		canon := FromLongbridgeSymbol(sq.Symbol)
 		f.mu.Lock()
+		if f.qctx != qctx {
+			f.mu.Unlock()
+			return
+		}
 		snap := f.quotes[canon]
 		snap.Symbol = canon
 		if sq.LastDone != nil && sq.LastDone.IsPositive() {
@@ -302,7 +417,7 @@ func (f *LongbridgeFeed) pullInitialSnapshots(ctx context.Context, qctx *lbquote
 	}
 }
 
-func (f *LongbridgeFeed) handlePushQuote(ev *lbquote.PushQuote) {
+func (f *LongbridgeFeed) handlePushQuote(qctx *lbquote.QuoteContext, ev *lbquote.PushQuote) {
 	if ev == nil {
 		return
 	}
@@ -310,6 +425,10 @@ func (f *LongbridgeFeed) handlePushQuote(ev *lbquote.PushQuote) {
 	now := time.Now()
 
 	f.mu.Lock()
+	if f.qctx != qctx {
+		f.mu.Unlock()
+		return
+	}
 	snap := f.quotes[canon]
 	snap.Symbol = canon
 	if ev.LastDone != nil && ev.LastDone.IsPositive() {
@@ -336,14 +455,13 @@ func (f *LongbridgeFeed) handlePushQuote(ev *lbquote.PushQuote) {
 	snap.ReceivedAt = now
 	snap.TradeSession = fmt.Sprintf("%v", ev.TradeSession)
 	f.quotes[canon] = snap
-	f.status.Connected = true
 	f.status.LastMessageAt = now
 	f.mu.Unlock()
 
 	f.emit(snap)
 }
 
-func (f *LongbridgeFeed) handlePushDepth(ev *lbquote.PushDepth) {
+func (f *LongbridgeFeed) handlePushDepth(qctx *lbquote.QuoteContext, ev *lbquote.PushDepth) {
 	if ev == nil {
 		return
 	}
@@ -351,6 +469,10 @@ func (f *LongbridgeFeed) handlePushDepth(ev *lbquote.PushDepth) {
 	now := time.Now()
 
 	f.mu.Lock()
+	if f.qctx != qctx {
+		f.mu.Unlock()
+		return
+	}
 	snap := f.quotes[canon]
 	snap.Symbol = canon
 	if len(ev.Bid) > 0 && ev.Bid[0] != nil && ev.Bid[0].Price != nil && ev.Bid[0].Price.IsPositive() {
@@ -368,17 +490,45 @@ func (f *LongbridgeFeed) handlePushDepth(ev *lbquote.PushDepth) {
 }
 
 // Candlesticks fetches historical OHLCV bars from Longbridge OpenAPI.
+// When the streaming feed is disconnected (e.g. reviewing archive charts while NYSE is closed),
+// it uses a short-lived on-demand QuoteContext with a 5-minute in-memory cache and closes immediately.
 func (f *LongbridgeFeed) Candlesticks(ctx context.Context, symbol string, period market.Period, count int) ([]market.KLineBar, error) {
-	f.mu.RLock()
-	qctx := f.qctx
-	f.mu.RUnlock()
-
-	if qctx == nil {
-		return nil, fmt.Errorf("长桥行情尚未连接")
-	}
 	if count <= 0 {
 		count = 120
 	}
+	canon, _ := market.NormalizeSymbol(symbol)
+	cacheKey := fmt.Sprintf("%s:%s:%d", canon, period, count)
+
+	f.mu.RLock()
+	qctx := f.qctx
+	cached, hasCache := f.barCache[cacheKey]
+	f.mu.RUnlock()
+
+	if qctx == nil {
+		if hasCache && time.Since(cached.fetchedAt) < 5*time.Minute && len(cached.bars) > 0 {
+			return append([]market.KLineBar{}, cached.bars...), nil
+		}
+		cfg := f.cfgMgr.Get()
+		if !cfg.IsLongbridgeConfigured() {
+			return nil, fmt.Errorf("长桥行情尚未连接")
+		}
+		lbCfg, err := lbconfig.New(lbconfig.WithConfigKey(
+			cfg.LongbridgeAppKey,
+			cfg.LongbridgeAppSecret,
+			cfg.LongbridgeAccessToken,
+		))
+		if err != nil {
+			return nil, err
+		}
+		lbCfg.ReadQueueSize = 256
+		tmpCtx, err := lbquote.NewFromCfg(lbCfg)
+		if err != nil {
+			return nil, fmt.Errorf("临时拉取长桥 K 线失败: %w", err)
+		}
+		defer tmpCtx.Close()
+		qctx = tmpCtx
+	}
+
 	lbSym := ToLongbridgeSymbol(symbol)
 	lbPeriod := mapPeriodToLongbridge(period)
 
@@ -417,6 +567,11 @@ func (f *LongbridgeFeed) Candlesticks(ctx context.Context, symbol string, period
 			Amount:    amt,
 			ChangePct: chgPct,
 		})
+	}
+	if len(bars) > 0 {
+		f.mu.Lock()
+		f.barCache[cacheKey] = cachedBars{bars: append([]market.KLineBar{}, bars...), fetchedAt: time.Now()}
+		f.mu.Unlock()
 	}
 	return bars, nil
 }

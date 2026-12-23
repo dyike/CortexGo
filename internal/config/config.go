@@ -13,11 +13,26 @@ const (
 	DefaultMagpieBaseURL = "http://127.0.0.1:3425/v1"
 	DefaultFastModel     = "gpt-4.1-mini"
 	DefaultDeepModel     = "gpt-4o"
+
+	LiveModeLocal      = "local"      // Local SQLite simulated fractional-share matching
+	LiveModeLongbridge = "longbridge" // Longbridge TradeContext order routing with strict budget cap
+
+	LiveMarketAuto = "auto" // Auto switch: HKEX daytime (09:30-16:00 HKT) / NYSE nighttime (09:30-16:00 ET)
+	LiveMarketUS   = "us"
+	LiveMarketHK   = "hk"
 )
 
 // DefaultLiveWatchlist returns the default US stocks pool for the $100 AI live trading room.
 func DefaultLiveWatchlist() []string {
 	return []string{"usNVDA", "usAAPL", "usTSLA", "usMSFT", "usMETA", "usAMZN", "usAMD", "usPLTR"}
+}
+
+// DefaultHKLiveWatchlist returns the default liquid HKEX blue-chip & ETF pool.
+func DefaultHKLiveWatchlist() []string {
+	return []string{
+		"hk00700", "hk09988", "hk03690", "hk01810", "hk09618", "hk01211",
+		"hk00981", "hk02800", "hk03033", "hk07226", "hk07552",
+	}
 }
 
 // Config holds all application settings.
@@ -48,7 +63,12 @@ type Config struct {
 	LongbridgeAppKey      string   `json:"longbridge_app_key"`
 	LongbridgeAppSecret   string   `json:"longbridge_app_secret"`
 	LongbridgeAccessToken string   `json:"longbridge_access_token"`
+	LiveMarket            string   `json:"live_market"`            // "auto" | "us" | "hk"
+	LiveExecutionMode     string   `json:"live_execution_mode"`    // "local" | "longbridge"
+	LiveMaxBudgetUSD      float64  `json:"live_max_budget_usd"`    // Hard capital cap when routing US to Longbridge
+	LiveHKMaxBudgetHKD    float64  `json:"live_hk_max_budget_hkd"` // Hard capital cap when routing HK to Longbridge
 	LiveInitialCash       float64  `json:"live_initial_cash"`
+	LiveHKInitialCash     float64  `json:"live_hk_initial_cash"`
 	LiveIntervalMinutes   int      `json:"live_interval_minutes"`
 	LiveStaleSeconds      int      `json:"live_stale_seconds"`
 	LiveSlippageBps       float64  `json:"live_slippage_bps"`
@@ -56,6 +76,8 @@ type Config struct {
 	LiveMaxPositionPct    float64  `json:"live_max_position_pct"`
 	LiveWatchlist         []string `json:"live_watchlist"`
 	LiveBenchmark         string   `json:"live_benchmark"`
+	LiveHKWatchlist       []string `json:"live_hk_watchlist"`
+	LiveHKBenchmark       string   `json:"live_hk_benchmark"`
 }
 
 // Default returns sensible out-of-the-box defaults.
@@ -72,7 +94,12 @@ func Default() Config {
 		NotifyEnabled:       true,
 		PrivacyMode:         true,
 		DataDir:             dataDir,
+		LiveMarket:          LiveMarketAuto,
+		LiveExecutionMode:   LiveModeLocal,
+		LiveMaxBudgetUSD:    100.0,
+		LiveHKMaxBudgetHKD:  50000.0,
 		LiveInitialCash:     100.0,
+		LiveHKInitialCash:   50000.0,
 		LiveIntervalMinutes: 5,
 		LiveStaleSeconds:    30,
 		LiveSlippageBps:     5.0,
@@ -80,6 +107,8 @@ func Default() Config {
 		LiveMaxPositionPct:  35.0,
 		LiveWatchlist:       DefaultLiveWatchlist(),
 		LiveBenchmark:       "usQQQ",
+		LiveHKWatchlist:     DefaultHKLiveWatchlist(),
+		LiveHKBenchmark:     "hk02800",
 	}
 }
 
@@ -111,6 +140,155 @@ func (c Config) IsLongbridgeConfigured() bool {
 	return strings.TrimSpace(c.LongbridgeAppKey) != "" &&
 		strings.TrimSpace(c.LongbridgeAppSecret) != "" &&
 		strings.TrimSpace(c.LongbridgeAccessToken) != ""
+}
+
+// IsLongbridgeExecution reports whether orders should be routed to Longbridge TradeContext
+// under the LiveMaxBudgetUSD capital cap instead of local simulated matching.
+func (c Config) IsLongbridgeExecution() bool {
+	return strings.EqualFold(strings.TrimSpace(c.LiveExecutionMode), LiveModeLongbridge)
+}
+
+// EffectiveLiveBudgetUSD returns the active USD budget cap for US Longbridge execution.
+func (c Config) EffectiveLiveBudgetUSD() float64 {
+	if c.LiveMaxBudgetUSD > 0 {
+		return c.LiveMaxBudgetUSD
+	}
+	if c.LiveInitialCash > 0 {
+		return c.LiveInitialCash
+	}
+	return 100.0
+}
+
+// LiveMarketPref returns the configured preference: "auto" (default), "us", or "hk".
+func (c Config) LiveMarketPref() string {
+	switch strings.ToLower(strings.TrimSpace(c.LiveMarket)) {
+	case LiveMarketUS:
+		return LiveMarketUS
+	case LiveMarketHK:
+		return LiveMarketHK
+	default:
+		return LiveMarketAuto
+	}
+}
+
+// ActiveLiveMarket returns "hk" or "us" for static callers (in "auto" mode prefer livetrade.ResolveLiveMarket).
+func (c Config) ActiveLiveMarket() string {
+	if strings.EqualFold(strings.TrimSpace(c.LiveMarket), LiveMarketHK) {
+		return LiveMarketHK
+	}
+	return LiveMarketUS
+}
+
+// IsHKLiveMarket reports whether LiveMarket is explicitly pinned to HK.
+func (c Config) IsHKLiveMarket() bool {
+	return c.ActiveLiveMarket() == LiveMarketHK
+}
+
+// IsHKMarket reports whether a resolved market code is "hk".
+func IsHKMarket(mkt string) bool {
+	return strings.EqualFold(strings.TrimSpace(mkt), LiveMarketHK)
+}
+
+// CurrencyFor returns "HKD" or "USD" for a resolved market code.
+func (c Config) CurrencyFor(mkt string) string {
+	if IsHKMarket(mkt) {
+		return "HKD"
+	}
+	return "USD"
+}
+
+// CurrencySymbolFor returns "HK$" or "$" for a resolved market code.
+func (c Config) CurrencySymbolFor(mkt string) string {
+	if IsHKMarket(mkt) {
+		return "HK$"
+	}
+	return "$"
+}
+
+// WatchlistFor returns the watchlist for a resolved market code ("us" or "hk").
+func (c Config) WatchlistFor(mkt string) []string {
+	if IsHKMarket(mkt) {
+		if len(c.LiveHKWatchlist) > 0 {
+			return c.LiveHKWatchlist
+		}
+		return DefaultHKLiveWatchlist()
+	}
+	if len(c.LiveWatchlist) > 0 {
+		return c.LiveWatchlist
+	}
+	return DefaultLiveWatchlist()
+}
+
+// BenchmarkFor returns the benchmark symbol for a resolved market code.
+func (c Config) BenchmarkFor(mkt string) string {
+	if IsHKMarket(mkt) {
+		if strings.TrimSpace(c.LiveHKBenchmark) != "" {
+			return c.LiveHKBenchmark
+		}
+		return "hk02800"
+	}
+	if strings.TrimSpace(c.LiveBenchmark) != "" {
+		return c.LiveBenchmark
+	}
+	return "usQQQ"
+}
+
+// BudgetFor returns the hard capital cap (HKD for HK, USD for US) for a resolved market code.
+func (c Config) BudgetFor(mkt string) float64 {
+	if IsHKMarket(mkt) {
+		if c.LiveHKMaxBudgetHKD > 0 {
+			return c.LiveHKMaxBudgetHKD
+		}
+		if c.LiveHKInitialCash > 0 {
+			return c.LiveHKInitialCash
+		}
+		return 50000.0
+	}
+	return c.EffectiveLiveBudgetUSD()
+}
+
+// InitialCashFor returns the local initial cash for a resolved market code.
+func (c Config) InitialCashFor(mkt string) float64 {
+	if IsHKMarket(mkt) {
+		if c.LiveHKInitialCash > 0 {
+			return c.LiveHKInitialCash
+		}
+		return 50000.0
+	}
+	if c.LiveInitialCash > 0 {
+		return c.LiveInitialCash
+	}
+	return 100.0
+}
+
+// ActiveLiveCurrency returns "HKD" or "USD" for the static live market.
+func (c Config) ActiveLiveCurrency() string {
+	return c.CurrencyFor(c.ActiveLiveMarket())
+}
+
+// ActiveLiveCurrencySymbol returns "HK$" or "$" for display.
+func (c Config) ActiveLiveCurrencySymbol() string {
+	return c.CurrencySymbolFor(c.ActiveLiveMarket())
+}
+
+// ActiveLiveWatchlist returns the watchlist for the static live market.
+func (c Config) ActiveLiveWatchlist() []string {
+	return c.WatchlistFor(c.ActiveLiveMarket())
+}
+
+// ActiveLiveBenchmark returns the benchmark symbol for the static live market.
+func (c Config) ActiveLiveBenchmark() string {
+	return c.BenchmarkFor(c.ActiveLiveMarket())
+}
+
+// ActiveLiveBudget returns the active capital cap (HKD for HK, USD for US).
+func (c Config) ActiveLiveBudget() float64 {
+	return c.BudgetFor(c.ActiveLiveMarket())
+}
+
+// ActiveLiveInitialCash returns the initial cash for the static live market.
+func (c Config) ActiveLiveInitialCash() float64 {
+	return c.InitialCashFor(c.ActiveLiveMarket())
 }
 
 // IsOpenAIConfigured reports whether the OpenAI Responses endpoint is configured.
@@ -270,8 +448,23 @@ func normalize(cfg Config) Config {
 	if cfg.DataDir == "" {
 		cfg.DataDir = defaultDataDir()
 	}
+	if cfg.LiveMarket != LiveMarketAuto && cfg.LiveMarket != LiveMarketUS && cfg.LiveMarket != LiveMarketHK {
+		cfg.LiveMarket = LiveMarketAuto
+	}
+	if cfg.LiveExecutionMode != LiveModeLocal && cfg.LiveExecutionMode != LiveModeLongbridge {
+		cfg.LiveExecutionMode = LiveModeLocal
+	}
 	if cfg.LiveInitialCash <= 0 {
 		cfg.LiveInitialCash = 100.0
+	}
+	if cfg.LiveHKInitialCash <= 0 {
+		cfg.LiveHKInitialCash = 50000.0
+	}
+	if cfg.LiveMaxBudgetUSD <= 0 {
+		cfg.LiveMaxBudgetUSD = cfg.LiveInitialCash
+	}
+	if cfg.LiveHKMaxBudgetHKD <= 0 {
+		cfg.LiveHKMaxBudgetHKD = cfg.LiveHKInitialCash
 	}
 	if cfg.LiveIntervalMinutes < 1 {
 		cfg.LiveIntervalMinutes = 5
@@ -293,6 +486,12 @@ func normalize(cfg Config) Config {
 	}
 	if strings.TrimSpace(cfg.LiveBenchmark) == "" {
 		cfg.LiveBenchmark = "usQQQ"
+	}
+	if len(cfg.LiveHKWatchlist) == 0 {
+		cfg.LiveHKWatchlist = DefaultHKLiveWatchlist()
+	}
+	if strings.TrimSpace(cfg.LiveHKBenchmark) == "" {
+		cfg.LiveHKBenchmark = "hk02800"
 	}
 	return cfg
 }

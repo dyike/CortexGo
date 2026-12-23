@@ -6,7 +6,12 @@ import (
 	"time"
 )
 
-const DefaultLiveAccountName = "us_ai_live_100"
+const (
+	DefaultLiveAccountName   = "us_ai_live_100"
+	BrokerLiveAccountName    = "us_ai_longbridge"
+	DefaultHKLiveAccountName = "hk_ai_live_local"
+	BrokerHKLiveAccountName  = "hk_ai_longbridge"
+)
 
 // LiveAccount stores the persistent $100 US AI paper trading account.
 // Monetary values are persisted as exact decimal strings to avoid float drift.

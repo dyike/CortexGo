@@ -649,10 +649,14 @@ func (v *WatchlistView) renderDetailPane(cx *el.Context) el.Element {
 			kit.Button("保存", v.saveSelectedPosition).Variant(kit.ButtonSecondary).Size(30).Render(cx),
 		)
 	}
-	posBox := el.Div().Gap(6).Items(el.Stretch).Child(
+	groupRow := el.Div().Row().Items(el.Center).Gap(8).Child(
+		el.Text("分组").TextSize(11).MaxLines(1).NoShrink().TextColor(theme.Muted),
+		el.Div().Grow().MinW(el.Dp(0)).Child(v.groupInput.Render(cx)),
+	)
+	posBox := el.Div().Gap(8).Items(el.Stretch).Child(
 		pnlRow,
-		v.groupInput.Render(cx),
 		editRow,
+		groupRow,
 	)
 
 	sparkBox := el.Div().Gap(6).Items(el.Stretch).Child(

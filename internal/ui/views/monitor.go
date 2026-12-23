@@ -106,9 +106,9 @@ func NewMonitorPage(
 		monitorEng:   monitorEng,
 		onOpenKLine:  onOpenKLine,
 		activeTab:    "alerts",
-		symInput:     kit.Input("").Placeholder("股票代码，如 600519 / NVDA"),
+		symInput:     kit.Input("").Placeholder("代码 如 600519 / NVDA"),
 		kindSelect:   kit.Select("", "价格突破", "价格跌破", "涨幅超%", "跌幅超%", "日K多指标共振", "移动止盈回撤%", "跌破MA均线", "放量突破%"),
-		threshInput:  kit.Input("").Placeholder("阈值 (如 1600 / 8 / 20)"),
+		threshInput:  kit.Input("").Placeholder("阈值 如 1600 / 8"),
 		reviewDoc:    markdown.New("").StreamFade(true),
 		planSymIn:    kit.Input("").Placeholder("标的代码"),
 		planDirSel:   kit.Select("", "买入", "卖出", "观望", "复盘笔记"),
@@ -520,16 +520,14 @@ func (p *MonitorPage) Render(cx *el.Context) el.Element {
 }
 
 func (p *MonitorPage) renderAlerts(cx *el.Context) el.Element {
-	scanLbl := "立即扫描"
-	if p.scanning {
-		scanLbl = "扫描中…"
-	}
 	addBar := el.Div().P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
-		el.Div().W(el.Dp(180)).Child(p.symInput.Render(cx)),
-		el.Div().W(el.Dp(168)).Child(p.kindSelect.Render(cx)),
+		el.Div().W(el.Dp(188)).Child(p.symInput.Render(cx)),
+		el.Div().W(el.Dp(172)).Child(p.kindSelect.Render(cx)),
 		el.Div().W(el.Dp(156)).Child(p.threshInput.Render(cx)),
 		kit.Button("添加监控", p.addRule).Icon(kit.IconPlus).Size(32).Render(cx),
-		kit.Button(scanLbl, p.scanNow).Variant(kit.ButtonSecondary).Size(32).Render(cx),
+		el.Div().W(el.Dp(88)).Child(
+			kit.Button("立即扫描", p.scanNow).Loading(p.scanning).Variant(kit.ButtonSecondary).Size(32).Render(cx),
+		),
 	)
 
 	rulesBox := el.Div().P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
@@ -573,7 +571,7 @@ func (p *MonitorPage) renderReviewList(cx *el.Context) el.Element {
 		el.Div().Grow().Child(kit.Button("每日复盘", func() { p.generateReview("daily") }).Variant(kit.ButtonSecondary).Size(30).Render(cx)),
 	)
 
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
 	if len(p.reports) == 0 {
 		list.Child(el.Text("暂无复盘归档，点击上方按钮由 AI 一键生成。").TextSize(12).TextColor(theme.Muted).P(8))
 	} else {
@@ -590,8 +588,8 @@ func (p *MonitorPage) renderReviewList(cx *el.Context) el.Element {
 			list.Child(el.Div().Px(10).Py(8).Gap(3).Rounded(theme.RadiusMd).Bg(bg).OnClick(func() {
 				p.selectReport(rep)
 			}).Child(
-				el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-					el.Text(rep.Title).TextSize(12).Bold(),
+				el.Div().MinW(el.Dp(0)).Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
+					el.Text(rep.Title).TextSize(12).Bold().MaxLines(1).Grow().MinW(el.Dp(0)),
 					kit.Button("", func() {
 						_ = p.db.DeleteReviewReport(rep.ID)
 						p.reloadReviews()
@@ -650,7 +648,7 @@ func (p *MonitorPage) renderPlans(cx *el.Context) el.Element {
 	)
 
 	listCard := el.Div().Grow().MinH(el.Dp(0)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 	if len(p.plans) == 0 {
 		list.Child(el.Text("暂无每日操作计划与交易日志。").TextSize(12).TextColor(theme.Muted).P(10))
 	}
@@ -853,7 +851,7 @@ func (p *MonitorPage) renderStrategyBacktestPane(cx *el.Context) el.Element {
 	tradesCard := el.Div().Grow().MinH(el.Dp(120)).P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text(fmt.Sprintf("逐笔成交明细 (%d 笔)", r.TradeCount)).TextSize(13).Bold(),
 	)
-	tList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	tList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
 	for i := len(r.Trades) - 1; i >= 0; i-- {
 		tr := r.Trades[i]
 		tList.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusSm).Bg(theme.Bg).Row().Items(el.Center).Justify(el.SpaceBetween).Child(
@@ -891,7 +889,7 @@ func (p *MonitorPage) renderPromptReplayPane(cx *el.Context) el.Element {
 			el.Text(fmt.Sprintf("回放标的: %s · 模板: %s", market.DisplayCode(r.Symbol), r.TemplateName)).TextSize(14).Bold(),
 			el.Text(fmt.Sprintf("方向命中率 %.1f%% · 看多5日均收益 %+.2f%%", r.HitRatePct, r.BullAvg5D)).TextSize(12).Mono().Bold().TextColor(theme.PrimaryText),
 		))
-		list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Items(el.Stretch)
+		list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 		for _, pt := range r.Points {
 			hitLbl, hitCol := "未命中", mc.Down
 			if pt.Hit {
@@ -925,7 +923,7 @@ func (p *MonitorPage) renderRecommendBacktestPane(cx *el.Context) el.Element {
 	)
 
 	listCard := el.Div().Grow().MinH(el.Dp(0)).P(14).Gap(8).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(6).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(6).Items(el.Stretch)
 	if len(p.recs) == 0 {
 		list.Child(el.Text("暂无 AI 推荐记录。在 AI 投研中给出明确关注建议时会自动调用 save_recommendation 记入本表，支持与沪深300对比计算超额收益。").TextSize(12).TextColor(theme.Muted).P(10))
 	}
@@ -957,7 +955,7 @@ func (p *MonitorPage) renderCron(cx *el.Context) el.Element {
 	card := el.Div().Grow().MinH(el.Dp(0)).P(16).Gap(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text("定时自动化任务（工作日按设定时刻自动执行，支持同步推送至飞书/钉钉）").TextSize(13).Bold(),
 	)
-	list := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(8).Items(el.Stretch)
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
 	for _, t := range p.cronTasks {
 		task := t
 		last := "尚未执行"
@@ -1156,7 +1154,7 @@ func (p *MonitorPage) renderPortfolioBacktestPane(cx *el.Context) el.Element {
 	tradesCard := el.Div().Grow().MinH(el.Dp(110)).P(14).Gap(6).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
 		el.Text(fmt.Sprintf("组合成交明细 (%d 笔)", r.TradeCount)).TextSize(13).Bold(),
 	)
-	tList := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Gap(4).Items(el.Stretch)
+	tList := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
 	for i := len(r.Trades) - 1; i >= 0; i-- {
 		tr := r.Trades[i]
 		tList.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusSm).Bg(theme.Bg).Row().Items(el.Center).Justify(el.SpaceBetween).Child(

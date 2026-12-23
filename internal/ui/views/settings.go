@@ -50,13 +50,17 @@ type SettingsPage struct {
 	dingURLIn   *kit.InputView
 	dingSecIn   *kit.InputView
 
-	// Broker & Market Data (Longbridge OpenAPI + core paper trading params)
-	lbAppKeyIn      *kit.InputView
-	lbAppSecretIn   *kit.InputView
-	lbAccessTokenIn *kit.InputView
-	liveInitCashIn  *kit.InputView
-	liveIntervalIn  *kit.InputView
-	liveMaxPosIn    *kit.InputView
+	// Broker & Market Data (Longbridge OpenAPI + dual-mode execution & budget cap)
+	lbAppKeyIn       *kit.InputView
+	lbAppSecretIn    *kit.InputView
+	lbAccessTokenIn  *kit.InputView
+	liveMarketSelect *kit.SelectView
+	liveModeSelect   *kit.SelectView
+	liveBudgetIn     *kit.InputView
+	liveHKBudgetIn   *kit.InputView
+	liveInitCashIn   *kit.InputView
+	liveIntervalIn   *kit.InputView
+	liveMaxPosIn     *kit.InputView
 
 	toast ToastFunc
 }
@@ -71,7 +75,7 @@ func NewSettingsPage(cfgMgr *config.Manager, onThemeChange func(mode string), on
 		activeSection:   "general",
 		baseURLIn:       kit.Input("").Placeholder(config.DefaultOpenAIBaseURL),
 		apiKeyIn:        kit.Input("").Placeholder("sk-...（本机 Magpie 网关可留空）").Password(),
-		modelPickSel:    kit.Select("选择模型").Searchable(),
+		modelPickSel:    kit.Select("").Searchable(),
 		fastModelIn:     kit.Input("").Placeholder(config.DefaultFastModel),
 		deepModelIn:     kit.Input("").Placeholder(config.DefaultDeepModel),
 		maxTokensIn:     kit.Input("").Placeholder("8192"),
@@ -84,10 +88,14 @@ func NewSettingsPage(cfgMgr *config.Manager, onThemeChange func(mode string), on
 		feishuSecIn:     kit.Input("").Placeholder("留空则不签名").Password(),
 		dingURLIn:       kit.Input("").Placeholder("https://oapi.dingtalk.com/robot/send?access_token=..."),
 		dingSecIn:       kit.Input("").Placeholder("SEC...").Password(),
-		lbAppKeyIn:      kit.Input("").Placeholder("LONGPORT_APP_KEY"),
-		lbAppSecretIn:   kit.Input("").Placeholder("LONGPORT_APP_SECRET").Password(),
-		lbAccessTokenIn: kit.Input("").Placeholder("LONGPORT_ACCESS_TOKEN").Password(),
-		liveInitCashIn:  kit.Input("").Placeholder("100"),
+		lbAppKeyIn:       kit.Input("").Placeholder("LONGPORT_APP_KEY"),
+		lbAppSecretIn:    kit.Input("").Placeholder("LONGPORT_APP_SECRET").Password(),
+		lbAccessTokenIn:  kit.Input("").Placeholder("LONGPORT_ACCESS_TOKEN").Password(),
+		liveMarketSelect: kit.Select("", "自动切换 (港股白天 / 美股夜间)", "仅港股 (HK · HKD)", "仅美股 (US · USD)"),
+		liveModeSelect:   kit.Select("", "本地模拟撮合 (碎股)", "长桥交易接口 (整股/整手·限额)"),
+		liveBudgetIn:     kit.Input("").Placeholder("100"),
+		liveHKBudgetIn:   kit.Input("").Placeholder("50000"),
+		liveInitCashIn:   kit.Input("").Placeholder("100"),
 		liveIntervalIn:  kit.Input("").Placeholder("5"),
 		liveMaxPosIn:    kit.Input("").Placeholder("35"),
 		toast:           toast,
@@ -116,6 +124,25 @@ func (s *SettingsPage) syncFromConfig(cfg config.Config) {
 	s.lbAppKeyIn.SetValue(cfg.LongbridgeAppKey)
 	s.lbAppSecretIn.SetValue(cfg.LongbridgeAppSecret)
 	s.lbAccessTokenIn.SetValue(cfg.LongbridgeAccessToken)
+	switch cfg.LiveMarketPref() {
+	case config.LiveMarketHK:
+		s.liveMarketSelect.SetValue("仅港股 (HK · HKD)")
+	case config.LiveMarketUS:
+		s.liveMarketSelect.SetValue("仅美股 (US · USD)")
+	default:
+		s.liveMarketSelect.SetValue("自动切换 (港股白天 / 美股夜间)")
+	}
+	if cfg.IsLongbridgeExecution() {
+		s.liveModeSelect.SetValue("长桥交易接口 (整股/整手·限额)")
+	} else {
+		s.liveModeSelect.SetValue("本地模拟撮合 (碎股)")
+	}
+	s.liveBudgetIn.SetValue(fmt.Sprintf("%.0f", cfg.EffectiveLiveBudgetUSD()))
+	hkBudget := cfg.LiveHKMaxBudgetHKD
+	if hkBudget <= 0 {
+		hkBudget = 50000
+	}
+	s.liveHKBudgetIn.SetValue(fmt.Sprintf("%.0f", hkBudget))
 	s.liveInitCashIn.SetValue(fmt.Sprintf("%.0f", cfg.LiveInitialCash))
 	s.liveIntervalIn.SetValue(strconv.Itoa(cfg.LiveIntervalMinutes))
 	s.liveMaxPosIn.SetValue(fmt.Sprintf("%.0f", cfg.LiveMaxPositionPct))
@@ -166,6 +193,31 @@ func (s *SettingsPage) bindInstantPersistence() {
 		_ = s.cfgMgr.Update(func(c *config.Config) { c.PrivacyMode = on })
 	})
 
+	s.liveMarketSelect.OnChange(func(val string) {
+		mkt := config.LiveMarketAuto
+		switch {
+		case strings.Contains(val, "仅港股"):
+			mkt = config.LiveMarketHK
+		case strings.Contains(val, "仅美股"):
+			mkt = config.LiveMarketUS
+		}
+		_ = s.cfgMgr.Update(func(c *config.Config) { c.LiveMarket = mkt })
+		if s.onConfigChange != nil {
+			s.onConfigChange()
+		}
+	})
+
+	s.liveModeSelect.OnChange(func(val string) {
+		mode := config.LiveModeLocal
+		if strings.HasPrefix(val, "长桥") {
+			mode = config.LiveModeLongbridge
+		}
+		_ = s.cfgMgr.Update(func(c *config.Config) { c.LiveExecutionMode = mode })
+		if s.onConfigChange != nil {
+			s.onConfigChange()
+		}
+	})
+
 	bindInput := func(in *kit.InputView, notifyAI bool) {
 		in.OnChange(func(string) { s.persistSilent(notifyAI) })
 		in.OnSubmit(func(string) { s.persistSilent(notifyAI) })
@@ -183,6 +235,8 @@ func (s *SettingsPage) bindInstantPersistence() {
 	bindInput(s.lbAppKeyIn, false)
 	bindInput(s.lbAppSecretIn, false)
 	bindInput(s.lbAccessTokenIn, false)
+	bindInput(s.liveBudgetIn, true)
+	bindInput(s.liveHKBudgetIn, true)
 	bindInput(s.liveInitCashIn, false)
 	bindInput(s.liveIntervalIn, false)
 	bindInput(s.liveMaxPosIn, false)
@@ -293,6 +347,12 @@ func (s *SettingsPage) persistSilent(notifyAI bool) {
 		c.LongbridgeAppKey = strings.TrimSpace(s.lbAppKeyIn.Value())
 		c.LongbridgeAppSecret = strings.TrimSpace(s.lbAppSecretIn.Value())
 		c.LongbridgeAccessToken = strings.TrimSpace(s.lbAccessTokenIn.Value())
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s.liveBudgetIn.Value()), 64); err == nil && v > 0 {
+			c.LiveMaxBudgetUSD = v
+		}
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s.liveHKBudgetIn.Value()), 64); err == nil && v > 0 {
+			c.LiveHKMaxBudgetHKD = v
+		}
 		if v, err := strconv.ParseFloat(strings.TrimSpace(s.liveInitCashIn.Value()), 64); err == nil && v > 0 {
 			c.LiveInitialCash = v
 		}
@@ -338,7 +398,7 @@ func (s *SettingsPage) Render(cx *el.Context) el.Element {
 		icon  kit.IconName
 	}{
 		{"general", "通用与外观", kit.IconSettings},
-		{"ai", "AI 模型 (Responses)", kit.IconFile},
+		{"ai", "AI 模型", kit.IconFile},
 		{"livetrade", "券商与行情", kit.IconCheck},
 		{"bot", "推送机器人", kit.IconBell},
 		{"about", "数据与关于", kit.IconInbox},
@@ -382,7 +442,7 @@ func (s *SettingsPage) Render(cx *el.Context) el.Element {
 		pane = s.renderGeneralSection(cx)
 	}
 
-	content := el.Div().Grow().MinH(el.Dp(0)).ScrollY().Pr(6).Gap(14).Items(el.Stretch).Child(pane)
+	content := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(14).Items(el.Stretch).Child(pane)
 
 	return el.Div().HFull().Row().Gap(16).Items(el.Stretch).Child(nav, content)
 }
@@ -433,9 +493,9 @@ func (s *SettingsPage) renderGeneralSection(cx *el.Context) el.Element {
 func (s *SettingsPage) renderAISection(cx *el.Context) el.Element {
 	connRows := []el.Element{
 		settingRow("Base URL", "OpenAI Responses 协议地址（官方或本机 Magpie 网关）",
-			el.Div().W(el.Dp(250)).Child(s.baseURLIn.Render(cx))),
+			el.Div().W(el.Dp(290)).Child(s.baseURLIn.Render(cx))),
 		settingRow("API Key", "支持 OPENAI_API_KEY 环境变量，本机 Magpie 可留空",
-			el.Div().W(el.Dp(250)).Child(s.apiKeyIn.Render(cx))),
+			el.Div().W(el.Dp(290)).Child(s.apiKeyIn.Render(cx))),
 		settingRow("网关检测与模型列表", s.modelsStatus,
 			el.Div().Row().Items(el.Center).Gap(6).Child(
 				kit.Button("检测 Magpie", s.detectMagpie).Variant(kit.ButtonSecondary).Size(28).Render(cx),
@@ -443,31 +503,37 @@ func (s *SettingsPage) renderAISection(cx *el.Context) el.Element {
 			)),
 	}
 	if len(s.models) > 0 {
-		connRows = append(connRows, settingRow("快捷应用模型", "从已拉取列表一键填入主力/深度模型",
-			el.Div().Row().Items(el.Center).Gap(6).Child(
-				el.Div().W(el.Dp(160)).Child(s.modelPickSel.Render(cx)),
-				kit.Button("主力", func() {
+		pickerRow := el.Div().Py(10).Gap(8).Items(el.Stretch).Child(
+			el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
+				el.Text("快捷应用模型").TextSize(13).Bold().TextColor(theme.Text),
+				el.Text("从已拉取列表一键填入主力 / 深度模型").TextSize(11).TextColor(theme.Muted),
+			),
+			el.Div().Row().Items(el.Center).Gap(8).Child(
+				el.Div().Grow().MinW(el.Dp(0)).Child(s.modelPickSel.Render(cx)),
+				kit.Button("设为主力", func() {
 					if v := strings.TrimSpace(s.modelPickSel.Value()); v != "" {
 						s.fastModelIn.SetValue(v)
 						s.persistSilent(true)
 					}
-				}).Variant(kit.ButtonSecondary).Size(26).Render(cx),
-				kit.Button("深度", func() {
+				}).Variant(kit.ButtonSecondary).Size(30).Render(cx),
+				kit.Button("设为深度", func() {
 					if v := strings.TrimSpace(s.modelPickSel.Value()); v != "" {
 						s.deepModelIn.SetValue(v)
 						s.persistSilent(true)
 					}
-				}).Variant(kit.ButtonSecondary).Size(26).Render(cx),
-			)))
+				}).Variant(kit.ButtonSecondary).Size(30).Render(cx),
+			),
+		)
+		connRows = append(connRows, pickerRow)
 	}
 
 	return el.Div().Gap(16).Items(el.Stretch).Child(
 		settingGroup("OpenAI Responses API（投研与直播共用）", connRows...),
 		settingGroup("模型参数",
 			settingRow("主力 / 直播模型", "用于快问、工具调用与 5m AI 直播交易决策",
-				el.Div().W(el.Dp(240)).Child(s.fastModelIn.Render(cx))),
+				el.Div().W(el.Dp(290)).Child(s.fastModelIn.Render(cx))),
 			settingRow("深度研判模型", "用于多空辩论与盘前/盘后复盘",
-				el.Div().W(el.Dp(240)).Child(s.deepModelIn.Render(cx))),
+				el.Div().W(el.Dp(290)).Child(s.deepModelIn.Render(cx))),
 			settingRow("最大输出 Tokens", "单次回复允许生成的最大 Token 上限",
 				el.Div().W(el.Dp(100)).Child(s.maxTokensIn.Render(cx))),
 		),
@@ -492,8 +558,18 @@ func (s *SettingsPage) renderLiveTradeSection(cx *el.Context) el.Element {
 			settingRow("Access Token", "长桥 OpenAPI Access Token",
 				el.Div().W(el.Dp(240)).Child(s.lbAccessTokenIn.Render(cx))),
 		),
+		settingGroup("下单执行模式与资金限额",
+			settingRow("直播交易市场", "默认自动切换：白天跑港股（09:30-16:00），夜间跑美股（21:30/22:30-04:00/05:00）",
+				el.Div().W(el.Dp(240)).Child(s.liveMarketSelect.Render(cx))),
+			settingRow("执行模式", "本地模拟撮合（碎股不发单）或长桥交易接口（整股/整手实发至长桥模拟盘）",
+				el.Div().W(el.Dp(220)).Child(s.liveModeSelect.Render(cx))),
+			settingRow("长桥美股上限 (USD)", "硬上限隔离：即使长桥账户有 $2000，设 100 也最多只动用 $100",
+				el.Div().W(el.Dp(100)).Child(s.liveBudgetIn.Render(cx))),
+			settingRow("长桥港股上限 (HKD)", "港股硬上限隔离（默认 HK$50,000，按港交所整手下单）",
+				el.Div().W(el.Dp(100)).Child(s.liveHKBudgetIn.Render(cx))),
+		),
 		settingGroup("模拟账户参数",
-			settingRow("初始本金 (USD)", "默认 $100，重置模拟账本后生效",
+			settingRow("本地模拟本金 (USD)", "默认 $100，重置本地模拟账本后生效",
 				el.Div().W(el.Dp(100)).Child(s.liveInitCashIn.Render(cx))),
 			settingRow("AI 决策周期 (分钟)", "默认每 5 分钟 K 线收盘触发一次",
 				el.Div().W(el.Dp(100)).Child(s.liveIntervalIn.Render(cx))),
