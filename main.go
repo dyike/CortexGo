@@ -98,7 +98,7 @@ func main() {
 		cur := win
 		winMu.Unlock()
 		if cur != nil && !cur.Closed() {
-			cur.Raise()
+			raiseWindow(cur)
 			return
 		}
 		winOpts := opts
