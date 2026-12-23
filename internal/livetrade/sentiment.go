@@ -403,14 +403,20 @@ func (e *Engine) RunSentimentSelection(ctx context.Context, autoPromote bool) (S
 		})
 	}
 	e.mu.Lock()
-	for _, prev := range e.discoveries {
+	if e.discoveriesByMkt == nil {
+		e.discoveriesByMkt = make(map[string][]DiscoveredStock)
+	}
+	if e.sentimentByMkt == nil {
+		e.sentimentByMkt = make(map[string]SentimentReport)
+	}
+	for _, prev := range e.discoveriesByMkt[activeMkt] {
 		if !mergedSeen[prev.Symbol] && len(merged) < 12 {
 			prev.InWatchlist = watchSetNow[prev.Symbol]
 			merged = append(merged, prev)
 		}
 	}
-	e.sentiment = report
-	e.discoveries = merged
+	e.sentimentByMkt[activeMkt] = report
+	e.discoveriesByMkt[activeMkt] = merged
 	e.mu.Unlock()
 	e.notify()
 

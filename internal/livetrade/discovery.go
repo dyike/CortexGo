@@ -249,7 +249,10 @@ func (e *Engine) DiscoverOpportunities(ctx context.Context, limit int) ([]Discov
 	}
 
 	e.mu.Lock()
-	e.discoveries = append([]DiscoveredStock{}, candidates...)
+	if e.discoveriesByMkt == nil {
+		e.discoveriesByMkt = make(map[string][]DiscoveredStock)
+	}
+	e.discoveriesByMkt[activeMkt] = append([]DiscoveredStock{}, candidates...)
 	e.mu.Unlock()
 	e.notify()
 	return candidates, nil

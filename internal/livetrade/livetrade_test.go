@@ -1073,3 +1073,58 @@ func TestAntiOvertradingGuardrails(t *testing.T) {
 		t.Fatalf("expected daily buy cap rejection, got %v", err)
 	}
 }
+
+func TestPerMarketIsolationHKAndUS(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveMarket = config.LiveMarketHK
+		c.LiveExecutionMode = config.LiveModeLocal
+	})
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	eng := NewEngineWithDeps(cfgMgr, db, nil, nil, nil)
+	defer eng.Close()
+
+	// Seed HK discoveries, sentiment, and broker info
+	eng.mu.Lock()
+	eng.discoveriesByMkt["hk"] = []DiscoveredStock{{Symbol: "hk00700", Name: "腾讯控股", ChangePct: 4.5}}
+	eng.sentimentByMkt["hk"] = SentimentReport{Summary: "港股科技强势领涨"}
+	eng.brokerInfoByMkt["hk"] = BrokerAccountInfo{Connected: true, Currency: "HKD", AvailableCash: decimal.NewFromInt(1000000)}
+	eng.discoveriesByMkt["us"] = []DiscoveredStock{{Symbol: "usNVDA", Name: "英伟达", ChangePct: 3.2}}
+	eng.sentimentByMkt["us"] = SentimentReport{Summary: "美股 AI 算力催化"}
+	eng.brokerInfoByMkt["us"] = BrokerAccountInfo{Connected: true, Currency: "USD", AvailableCash: decimal.NewFromInt(2000)}
+	eng.mu.Unlock()
+
+	hkSnap := eng.SnapshotState()
+	if hkSnap.Market != config.LiveMarketHK || hkSnap.Currency != "HKD" {
+		t.Fatalf("expected HK snapshot, got market=%s curr=%s", hkSnap.Market, hkSnap.Currency)
+	}
+	if len(hkSnap.Discoveries) != 1 || hkSnap.Discoveries[0].Symbol != "hk00700" {
+		t.Fatalf("expected HK discoveries only, got %+v", hkSnap.Discoveries)
+	}
+	if hkSnap.Sentiment.Summary != "港股科技强势领涨" || hkSnap.BrokerInfo.Currency != "HKD" {
+		t.Fatalf("unexpected HK sentiment/broker: %+v / %+v", hkSnap.Sentiment, hkSnap.BrokerInfo)
+	}
+
+	// Switch to US: every per-market field must switch cleanly with zero HK leakage
+	_ = cfgMgr.Update(func(c *config.Config) { c.LiveMarket = config.LiveMarketUS })
+	eng.RefreshMode()
+	usSnap := eng.SnapshotState()
+	if usSnap.Market != config.LiveMarketUS || usSnap.Currency != "USD" || usSnap.BenchmarkSymbol != "usQQQ" {
+		t.Fatalf("expected US snapshot, got market=%s curr=%s bench=%s", usSnap.Market, usSnap.Currency, usSnap.BenchmarkSymbol)
+	}
+	if len(usSnap.Discoveries) != 1 || usSnap.Discoveries[0].Symbol != "usNVDA" {
+		t.Fatalf("expected US discoveries only, got %+v", usSnap.Discoveries)
+	}
+	if usSnap.Sentiment.Summary != "美股 AI 算力催化" || usSnap.BrokerInfo.Currency != "USD" {
+		t.Fatalf("unexpected US sentiment/broker: %+v / %+v", usSnap.Sentiment, usSnap.BrokerInfo)
+	}
+}

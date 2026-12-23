@@ -430,8 +430,15 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 	if err != nil {
 		return storage.LiveTrade{}, err
 	}
+	mktKey := config.LiveMarketUS
+	if isHK {
+		mktKey = config.LiveMarketHK
+	}
 	e.mu.Lock()
-	e.brokerInfo = brokerInfo
+	if e.brokerInfoByMkt == nil {
+		e.brokerInfoByMkt = make(map[string]BrokerAccountInfo)
+	}
+	e.brokerInfoByMkt[mktKey] = brokerInfo
 	e.mu.Unlock()
 
 	// Use at least 20 bps marketable limit buffer for Longbridge so delayed paper quotes

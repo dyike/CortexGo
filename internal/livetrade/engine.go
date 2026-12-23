@@ -125,17 +125,17 @@ type Engine struct {
 	newsProvider    NewsProvider
 	broker          OrderBroker
 
-	mu            sync.RWMutex
-	account       storage.LiveAccount
-	brokerInfo    BrokerAccountInfo
-	autoRunning   bool
+	mu               sync.RWMutex
+	account          storage.LiveAccount
+	brokerInfoByMkt  map[string]BrokerAccountInfo
+	autoRunning      bool
 	deciding      bool
 	streamingText string
 	lastError     string
-	nextRunAt     time.Time
-	discoveries   []DiscoveredStock
-	sentiment     SentimentReport
-	listeners     []func()
+	nextRunAt        time.Time
+	discoveriesByMkt map[string][]DiscoveredStock
+	sentimentByMkt   map[string]SentimentReport
+	listeners        []func()
 
 	loopMu        sync.Mutex
 	feedStartMu   sync.Mutex
@@ -192,15 +192,18 @@ func NewEngineWithDeps(
 	}
 
 	e := &Engine{
-		cfgMgr:        cfgMgr,
-		db:            db,
-		marketSvc:     marketSvc,
-		feed:          feed,
-		aiClient:      aiClient,
-		account:       acc,
-		now:           time.Now,
-		quoteNotifyCh: make(chan struct{}, 1),
-		stopNotifyCh:  make(chan struct{}),
+		cfgMgr:           cfgMgr,
+		db:               db,
+		marketSvc:        marketSvc,
+		feed:             feed,
+		aiClient:         aiClient,
+		account:          acc,
+		brokerInfoByMkt:  make(map[string]BrokerAccountInfo),
+		discoveriesByMkt: make(map[string][]DiscoveredStock),
+		sentimentByMkt:   make(map[string]SentimentReport),
+		now:              time.Now,
+		quoteNotifyCh:    make(chan struct{}, 1),
+		stopNotifyCh:     make(chan struct{}),
 	}
 	e.account = e.loadActiveAccount()
 
@@ -247,6 +250,9 @@ func (e *Engine) runQuoteNotifier() {
 func (e *Engine) RefreshMode() {
 	acc := e.loadActiveAccount()
 	e.mu.Lock()
+	if e.account.Name != acc.Name {
+		e.lastError = ""
+	}
 	e.account = acc
 	e.mu.Unlock()
 	if e.feed != nil && e.feed.Status().Connected {
@@ -276,7 +282,8 @@ func (e *Engine) SyncBrokerInfo(ctx context.Context) (BrokerAccountInfo, error) 
 		return BrokerAccountInfo{}, fmt.Errorf("未配置长桥交易执行器")
 	}
 	cfg := e.cfgMgr.Get()
-	currency := cfg.CurrencyFor(e.activeMarket(e.now()))
+	mkt := e.activeMarket(e.now())
+	currency := cfg.CurrencyFor(mkt)
 	var (
 		info BrokerAccountInfo
 		err  error
@@ -287,7 +294,10 @@ func (e *Engine) SyncBrokerInfo(ctx context.Context) (BrokerAccountInfo, error) 
 		info, err = e.broker.AccountInfo(ctx)
 	}
 	e.mu.Lock()
-	e.brokerInfo = info
+	if e.brokerInfoByMkt == nil {
+		e.brokerInfoByMkt = make(map[string]BrokerAccountInfo)
+	}
+	e.brokerInfoByMkt[mkt] = info
 	e.mu.Unlock()
 	e.notify()
 	return info, err
@@ -590,12 +600,13 @@ func (e *Engine) runAutoLoop(ctx context.Context) {
 
 func (e *Engine) maybeRefreshSentimentAsync(ctx context.Context) {
 	now := e.now()
-	open, _ := sessionAtForMarket(e.activeMarket(now), now)
+	mkt := e.activeMarket(now)
+	open, _ := sessionAtForMarket(mkt, now)
 	if now.Before(open) {
 		return
 	}
 	e.mu.RLock()
-	last := e.sentiment.UpdatedAt
+	last := e.sentimentByMkt[mkt].UpdatedAt
 	e.mu.RUnlock()
 	if !last.IsZero() && now.Sub(last) < sentimentRefreshCadence {
 		return
@@ -1349,11 +1360,11 @@ func (e *Engine) SnapshotState() EngineSnapshot {
 	streamTxt := e.streamingText
 	lastErr := e.lastError
 	nextRun := e.nextRunAt
-	brokerInfo := e.brokerInfo
-	discoveries := append([]DiscoveredStock{}, e.discoveries...)
-	sentReport := e.sentiment
-	sentReport.Picks = append([]SentimentPick{}, e.sentiment.Picks...)
-	sentReport.PromotedSymbols = append([]string{}, e.sentiment.PromotedSymbols...)
+	brokerInfo := e.brokerInfoByMkt[mkt]
+	discoveries := append([]DiscoveredStock{}, e.discoveriesByMkt[mkt]...)
+	sentReport := e.sentimentByMkt[mkt]
+	sentReport.Picks = append([]SentimentPick{}, sentReport.Picks...)
+	sentReport.PromotedSymbols = append([]string{}, sentReport.PromotedSymbols...)
 	e.mu.RUnlock()
 
 	budgetCap := decimal.NewFromFloat(cfg.BudgetFor(mkt)).Round(6)

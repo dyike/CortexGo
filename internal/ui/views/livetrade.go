@@ -64,7 +64,9 @@ type LiveTradePage struct {
 	confirmResetUntil time.Time
 	connecting        bool
 	discovering       bool
+	discoverGen       uint64
 	sentimentScanning bool
+	sentimentGen      uint64
 }
 
 // NewLiveTradePage constructs the AI Live Paper Trading Room page.
@@ -145,17 +147,30 @@ func NewLiveTradePage(
 	}
 
 	engine.OnChange(func() {
-		next := engine.SnapshotState()
 		core.Update(func() {
+			next := engine.SnapshotState()
 			reopened := p.snap.MarketClosed && !next.MarketClosed
 			marketSwitched := p.snap.Market != next.Market
+			wasViewingArchive := !p.archiveOpen.IsZero()
 			p.snap = next
 			if marketSwitched {
 				p.selectedAud = nil
+				p.chartErr = ""
+				p.chartView.SetBars(nil)
+				p.discoverGen++
+				p.discovering = false
+				p.sentimentGen++
+				p.sentimentScanning = false
+				if wasViewingArchive && next.MarketClosed {
+					p.archiveOpen = next.SessionOpen
+				}
 				if len(next.Watchlist) > 0 {
 					p.selectedSymbol = next.Watchlist[0]
 				}
 				p.loadSelectedKLine()
+				if p.ledgerTab == "discover" && len(next.Discoveries) == 0 {
+					p.runDiscover()
+				}
 				return
 			}
 			if reopened {
@@ -221,16 +236,29 @@ func (p *LiveTradePage) switchMarket(target string) {
 	if target == p.snap.MarketPref {
 		return
 	}
+	wasViewingArchive := !p.archiveOpen.IsZero()
 	_ = p.cfgMgr.Update(func(c *config.Config) {
 		c.LiveMarket = target
 	})
 	p.engine.RefreshMode()
 	p.snap = p.engine.SnapshotState()
 	p.selectedAud = nil
+	p.chartErr = ""
+	p.chartView.SetBars(nil)
+	p.discoverGen++
+	p.discovering = false
+	p.sentimentGen++
+	p.sentimentScanning = false
+	if wasViewingArchive && p.snap.MarketClosed {
+		p.archiveOpen = p.snap.SessionOpen
+	}
 	if len(p.snap.Watchlist) > 0 {
 		p.selectedSymbol = p.snap.Watchlist[0]
 	}
 	p.loadSelectedKLine()
+	if p.ledgerTab == "discover" && len(p.snap.Discoveries) == 0 {
+		p.runDiscover()
+	}
 	var label string
 	switch target {
 	case config.LiveMarketHK:
@@ -436,11 +464,16 @@ func (p *LiveTradePage) runDiscover() {
 		return
 	}
 	p.discovering = true
+	p.discoverGen++
+	gen := p.discoverGen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		items, err := p.engine.DiscoverOpportunities(ctx, 10)
 		core.Update(func() {
+			if gen != p.discoverGen {
+				return
+			}
 			p.discovering = false
 			p.snap = p.engine.SnapshotState()
 			if err != nil {
@@ -457,11 +490,16 @@ func (p *LiveTradePage) runSentimentScan() {
 		return
 	}
 	p.sentimentScanning = true
+	p.sentimentGen++
+	gen := p.sentimentGen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 		defer cancel()
 		rep, err := p.engine.RunSentimentSelection(ctx, true)
 		core.Update(func() {
+			if gen != p.sentimentGen {
+				return
+			}
 			p.sentimentScanning = false
 			p.snap = p.engine.SnapshotState()
 			if err != nil {
@@ -621,9 +659,13 @@ func (p *LiveTradePage) renderMarketSwitchPill() el.Element {
 			bg = theme.Primary
 			fg = theme.RGB(0xFFFFFF)
 		}
-		return el.Div().Px(8).Py(2).Rounded(theme.RadiusSm).Bg(bg).Focusable(false).OnClick(func() {
+		pill := el.Div().Px(8).Py(2).Rounded(theme.RadiusSm).Bg(bg).Focusable(false).OnClick(func() {
 			p.switchMarket(code)
 		}).Child(el.Text(label).TextSize(11).Bold().MaxLines(1).NoShrink().TextColor(fg))
+		if !active {
+			pill.Hover(func(st *el.Style) { st.Bg(theme.Highlight) })
+		}
+		return pill
 	}
 	return el.Div().Row().Items(el.Center).Gap(2).P(2).Rounded(theme.RadiusMd).Bg(theme.Subtle).Border(1, theme.Border).NoShrink().Child(
 		mkPill(config.LiveMarketAuto, "自动"),
@@ -970,9 +1012,9 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 
 	var content el.Element
 	if p.ledgerTab == "discover" {
-		actW := el.Dp(64)
+		actW := el.Dp(72)
 		if !p.snap.MarketClosed {
-			actW = el.Dp(132)
+			actW = el.Dp(152)
 		}
 		list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(5).Items(el.Stretch)
 		if p.snap.Sentiment.Summary != "" {
@@ -984,7 +1026,7 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 		if len(p.snap.Discoveries) == 0 {
 			msg := fmt.Sprintf("点击「舆情选股」从 7x24 快讯自动提炼催化并选股，或点击「行情扫描」筛选强势%s", p.marketTitle())
 			if p.discovering || p.sentimentScanning {
-				msg = "正在扫描 7x24 舆情快讯与长桥实时盘口…"
+				msg = fmt.Sprintf("正在扫描 7x24 舆情快讯与%s行情…", p.marketTitle())
 			}
 			list.Child(el.Div().Py(24).Items(el.Center).Child(
 				el.Text(msg).TextSize(12).TextColor(theme.Muted),
@@ -999,9 +1041,11 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 				el.Div().W(el.Dp(62)).NoShrink().Row().Justify(el.End).Child(el.Text("涨跌幅").TextSize(10).TextColor(theme.Muted)),
 				el.Div().W(el.Dp(66)).NoShrink().Row().Justify(el.End).Child(el.Text("相对"+bench).TextSize(10).MaxLines(1).TextColor(theme.Muted)),
 				el.Div().Grow().MinW(el.Dp(0)).Child(el.Text("入选逻辑").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(actW).NoShrink().Row().Justify(el.End).Child(el.Text("操作").TextSize(10).TextColor(theme.Muted)),
+				el.Div().W(actW).NoShrink().Items(el.Center).Child(el.Text("操作").TextSize(10).TextColor(theme.Muted)),
 			))
 
+			accentBorder := color.NRGBA{R: theme.Primary.R, G: theme.Primary.G, B: theme.Primary.B, A: 0x66}
+			accentHover := color.NRGBA{R: theme.Primary.R, G: theme.Primary.G, B: theme.Primary.B, A: 0x52}
 			for _, d := range p.snap.Discoveries {
 				item := d
 				chgCol := mc.DeltaColor(item.ChangePct)
@@ -1013,18 +1057,41 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 				if itemName == "" {
 					itemName = "—"
 				}
-				actions := el.Div().W(actW).NoShrink().Row().Items(el.Center).Justify(el.End).Gap(6)
+				actions := el.Div().W(actW).NoShrink().Row().Items(el.Center).Justify(el.Center).Gap(6)
 				if !item.InWatchlist {
-					actions.Child(kit.Button("+ 观察", func() { p.addSymbol(item.Symbol) }).Variant(kit.ButtonGhost).Size(22).Render(cx))
+					actions.Child(
+						el.Div().W(el.Dp(72)).H(el.Dp(24)).Rounded(theme.RadiusMd).Bg(theme.Highlight).Border(1, accentBorder).
+							Focusable(false).Row().Items(el.Center).Justify(el.Center).Gap(3).
+							Hover(func(st *el.Style) { st.Bg(accentHover) }).
+							OnClick(func() { p.addSymbol(item.Symbol) }).Child(
+							kit.Icon(kit.IconPlus).Size(12).Color(theme.PrimaryText).Render(cx),
+							el.Text("观察").TextSize(11).Bold().MaxLines(1).NoShrink().TextColor(theme.PrimaryText),
+						),
+					)
 				} else {
-					actions.Child(el.Text("已观察").TextSize(10).MaxLines(1).NoShrink().TextColor(theme.Muted))
+					actions.Child(
+						el.Div().W(el.Dp(72)).H(el.Dp(24)).Rounded(theme.RadiusMd).Bg(theme.Surface).Border(1, theme.Border).
+							Row().Items(el.Center).Justify(el.Center).Gap(3).Child(
+							kit.Icon(kit.IconDone).Size(11).Color(theme.Muted).Render(cx),
+							el.Text("已观察").TextSize(11).MaxLines(1).NoShrink().TextColor(theme.Muted),
+						),
+					)
 				}
 				if !p.snap.MarketClosed {
-					actions.Child(kit.Button(qbLabel, func() { p.quickBuy(item.Symbol, qbAmt) }).Variant(kit.ButtonSecondary).Size(22).Render(cx))
+					actions.Child(
+						el.Div().W(el.Dp(74)).H(el.Dp(24)).Rounded(theme.RadiusMd).Bg(theme.Surface).Border(1, theme.Outline).
+							Focusable(false).Row().Items(el.Center).Justify(el.Center).
+							Hover(func(st *el.Style) { st.Bg(theme.Highlight) }).
+							OnClick(func() { p.quickBuy(item.Symbol, qbAmt) }).Child(
+							el.Text(qbLabel).TextSize(11).Bold().MaxLines(1).NoShrink().TextColor(theme.Text),
+						),
+					)
 				}
-				list.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusMd).Bg(theme.Subtle).Focusable(false).Row().Items(el.Center).Gap(10).OnClick(func() {
-					p.selectSymbol(item.Symbol)
-				}).Child(
+				list.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusMd).Bg(theme.Subtle).Focusable(false).Row().Items(el.Center).Gap(10).
+					Hover(func(st *el.Style) { st.Bg(theme.SubtleHover) }).
+					OnClick(func() {
+						p.selectSymbol(item.Symbol)
+					}).Child(
 					el.Div().W(el.Dp(74)).NoShrink().Child(
 						el.Text(market.DisplayCode(item.Symbol)).TextSize(12).Bold().Mono().MaxLines(1).TextColor(theme.Text),
 					),
@@ -1032,7 +1099,7 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 						el.Text(itemName).TextSize(12).Bold().MaxLines(1).TextColor(theme.Text),
 					),
 					el.Div().W(el.Dp(62)).NoShrink().Items(el.Center).Child(
-						el.Div().Px(6).Py(2).Rounded(theme.RadiusSm).Bg(theme.Bg).Child(
+						el.Div().Px(6).Py(2).Rounded(theme.RadiusSm).Bg(theme.Surface).Border(1, theme.Border).Child(
 							el.Text(item.Tag).TextSize(10).MaxLines(1).TextColor(theme.PrimaryText),
 						),
 					),
