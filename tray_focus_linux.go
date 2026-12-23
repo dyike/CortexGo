@@ -15,7 +15,7 @@ import (
 // raiseWindow brings an already-open window to the foreground and focuses it.
 // On Linux Wayland, Gio's ActionRaise is a no-op because xdg-shell forbids
 // unprompted focus stealing, so we also ask the active compositor (Hyprland/Sway)
-// via its native IPC to focus our process window.
+// via its native IPC to focus AND raise (bring_to_top) our process window.
 func raiseWindow(w *window.Window) {
 	if w == nil || w.Closed() {
 		return
@@ -32,13 +32,19 @@ func raiseWindow(w *window.Window) {
 }
 
 func focusHyprlandWindow(pid int) {
-	// Hyprland 0.57+ switched hyprctl dispatch/eval to Lua (hl.dispatch / hl.dsp.focus).
-	luaCmd := fmt.Sprintf(`hl.dispatch(hl.dsp.focus({ window = "pid:%d" }))`, pid)
+	// Hyprland 0.57+ uses Lua eval; floating windows require bring_to_top()
+	// after focus() so they rise above other floating windows in z-order.
+	luaCmd := fmt.Sprintf(
+		`hl.dispatch(hl.dsp.focus({ window = "pid:%d" })); hl.dispatch(hl.dsp.window.bring_to_top())`,
+		pid,
+	)
 	if runFocusCmd("hyprctl", "eval", luaCmd) == nil {
 		return
 	}
 	// Fallback for legacy Hyprland (< 0.57) dispatcher syntax.
-	_ = runFocusCmd("hyprctl", "dispatch", "focuswindow", fmt.Sprintf("pid:%d", pid))
+	if runFocusCmd("hyprctl", "dispatch", "focuswindow", fmt.Sprintf("pid:%d", pid)) == nil {
+		_ = runFocusCmd("hyprctl", "dispatch", "bringactivetotop")
+	}
 }
 
 func runFocusCmd(name string, args ...string) error {
