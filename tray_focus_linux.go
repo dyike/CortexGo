@@ -25,14 +25,24 @@ func raiseWindow(w *window.Window) {
 	pid := os.Getpid()
 	switch {
 	case os.Getenv("HYPRLAND_INSTANCE_SIGNATURE") != "":
-		go runFocusCmd("hyprctl", "dispatch", "focuswindow", fmt.Sprintf("pid:%d", pid))
+		go focusHyprlandWindow(pid)
 	case os.Getenv("SWAYSOCK") != "":
 		go runFocusCmd("swaymsg", fmt.Sprintf("[pid=%d] focus", pid))
 	}
 }
 
-func runFocusCmd(name string, args ...string) {
+func focusHyprlandWindow(pid int) {
+	// Hyprland 0.57+ switched hyprctl dispatch/eval to Lua (hl.dispatch / hl.dsp.focus).
+	luaCmd := fmt.Sprintf(`hl.dispatch(hl.dsp.focus({ window = "pid:%d" }))`, pid)
+	if runFocusCmd("hyprctl", "eval", luaCmd) == nil {
+		return
+	}
+	// Fallback for legacy Hyprland (< 0.57) dispatcher syntax.
+	_ = runFocusCmd("hyprctl", "dispatch", "focuswindow", fmt.Sprintf("pid:%d", pid))
+}
+
+func runFocusCmd(name string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	_ = exec.CommandContext(ctx, name, args...).Run()
+	return exec.CommandContext(ctx, name, args...).Run()
 }
