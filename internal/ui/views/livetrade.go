@@ -812,23 +812,35 @@ func (p *LiveTradePage) renderSummaryStrip(mc ui.MarketColors) el.Element {
 	retCol := mc.DeltaColor(p.snap.TotalReturnPct)
 	alphaCol := mc.DeltaColor(p.snap.AlphaPct)
 
-	// Card 1: Equity & Cash (shows strict budget cap & Longbridge available cash when in Longbridge mode)
+	// Card 1: Equity & Cash (in Longbridge mode, shows real broker account balance + AI buying-power cap pool)
+	privacy := p.cfgMgr.Get().PrivacyMode
 	card1Title := fmt.Sprintf("总净值 (%s)", p.snap.Currency)
+	card1Main := cs + p.snap.TotalEquity.StringFixed(2)
 	card1Foot := fmt.Sprintf("现金 %s%s · 持仓 %s%s · 仓位 %.0f%%",
 		cs, p.snap.Cash.StringFixed(2), cs, p.snap.MarketValue.StringFixed(2), p.snap.PositionWeightPct)
 	if p.snap.ExecutionMode == config.LiveModeLongbridge {
-		card1Title = fmt.Sprintf("限额净值（上限 %s%s）", cs, p.snap.BudgetCapUSD.StringFixed(0))
-		card1Foot = fmt.Sprintf("剩余 %s%s · 持仓 %s%s", cs, p.snap.BudgetRemainingUSD.StringFixed(2), cs, p.snap.MarketValue.StringFixed(2))
 		if p.snap.BrokerInfo.Connected && p.snap.BrokerInfo.AvailableCash.IsPositive() {
-			card1Foot += " · 券商 " + formatCompactCash(cs, p.snap.BrokerInfo.AvailableCash)
+			card1Title = fmt.Sprintf("长桥账户可用 (%s)", p.snap.Currency)
+			card1Main = formatGroupedMoney(cs, p.snap.BrokerInfo.AvailableCash)
+			card1Foot = fmt.Sprintf("购买力池 %s%s / 上限 %s%s · AI持仓 %s%s",
+				cs, p.snap.BudgetRemainingUSD.StringFixed(2),
+				cs, p.snap.BudgetCapUSD.StringFixed(0),
+				cs, p.snap.MarketValue.StringFixed(2))
+		} else {
+			card1Title = fmt.Sprintf("长桥购买力池（上限 %s%s）", cs, p.snap.BudgetCapUSD.StringFixed(0))
+			card1Main = cs + p.snap.BudgetRemainingUSD.StringFixed(2)
+			card1Foot = fmt.Sprintf("AI持仓 %s%s · 连接长桥后同步真实账户余额", cs, p.snap.MarketValue.StringFixed(2))
 		}
+	}
+	if privacy {
+		card1Main = cs + "****"
 	}
 	card1 := el.Div().Grow().MinW(el.Dp(0)).Px(12).Py(9).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(3).Items(el.Stretch).Child(
 		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
 			el.Text(card1Title).TextSize(11).MaxLines(1).TextColor(theme.Muted),
 			el.Text(fmt.Sprintf("%s (%+.2f%%)", signedMoney(cs, p.snap.TotalPnL.StringFixed(2)), p.snap.TotalReturnPct)).TextSize(11).Mono().Bold().MaxLines(1).NoShrink().TextColor(retCol),
 		),
-		el.Text(cs+p.snap.TotalEquity.StringFixed(2)).TextSize(21).Mono().Bold().MaxLines(1).TextColor(theme.Text),
+		el.Text(card1Main).TextSize(21).Mono().Bold().MaxLines(1).TextColor(theme.Text),
 		el.Text(card1Foot).TextSize(10).Mono().MaxLines(1).TextColor(theme.Muted),
 	)
 
@@ -1251,17 +1263,22 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors, lef
 			}
 			rows.Child(row)
 		}
-		cashF, _ := p.snap.Cash.Float64()
+		cashVal := p.snap.Cash
+		cashLabel := "可用现金"
+		if p.snap.ExecutionMode == config.LiveModeLongbridge {
+			cashVal = p.snap.BudgetRemainingUSD
+			cashLabel = fmt.Sprintf("购买力池剩余 (上限 %s%s)", cs, p.snap.BudgetCapUSD.StringFixed(0))
+		}
+		cashF, _ := cashVal.Float64()
 		cashCol := theme.RGB(0x94A3B8)
-		slices = append(slices, chart.DonutSlice{Label: "现金", Value: cashF, Color: cashCol})
+		slices = append(slices, chart.DonutSlice{Label: "可用", Value: cashF, Color: cashCol})
 		cashRow := el.Div().Px(10).Py(7).Rounded(theme.RadiusMd).Bg(theme.Subtle).Row().Items(el.Center).Gap(8).Child(
-			el.Div().W(el.Dp(82)).NoShrink().Row().Items(el.Center).Gap(6).Child(
+			el.Div().Grow().MinW(el.Dp(0)).Row().Items(el.Center).Gap(6).Child(
 				el.Div().W(el.Dp(7)).H(el.Dp(7)).Rounded(theme.RadiusFull).Bg(cashCol).NoShrink(),
-				el.Text("可用现金").TextSize(12).Bold().MaxLines(1).TextColor(theme.Text),
+				el.Text(cashLabel).TextSize(12).Bold().MaxLines(1).TextColor(theme.Text),
 			),
-			el.Div().Grow().MinW(el.Dp(0)),
 			el.Div().W(el.Dp(88)).NoShrink().Row().Justify(el.End).Child(
-				el.Text(cs+p.snap.Cash.StringFixed(2)).TextSize(12).Mono().MaxLines(1).TextColor(theme.Muted),
+				el.Text(cs+cashVal.StringFixed(2)).TextSize(12).Mono().MaxLines(1).TextColor(theme.Muted),
 			),
 			el.Div().W(el.Dp(58)).NoShrink().Row().Justify(el.End).Child(
 				el.Text(fmt.Sprintf("%.0f%%", 100-p.snap.PositionWeightPct)).TextSize(11).Mono().MaxLines(1).TextColor(theme.Muted),
@@ -1584,6 +1601,33 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes]) + "…"
+}
+
+func formatGroupedMoney(currSym string, v decimal.Decimal) string {
+	neg := v.IsNegative()
+	abs := v.Abs().StringFixed(2)
+	parts := strings.SplitN(abs, ".", 2)
+	intPart := parts[0]
+	n := len(intPart)
+	if n > 3 {
+		var b strings.Builder
+		rem := n % 3
+		if rem > 0 {
+			b.WriteString(intPart[:rem])
+		}
+		for i := rem; i < n; i += 3 {
+			if b.Len() > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(intPart[i : i+3])
+		}
+		intPart = b.String()
+	}
+	out := currSym + intPart + "." + parts[1]
+	if neg {
+		return "-" + out
+	}
+	return out
 }
 
 func formatCompactCash(currSym string, v decimal.Decimal) string {

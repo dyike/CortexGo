@@ -1157,4 +1157,14 @@ func TestPerMarketIsolationHKAndUS(t *testing.T) {
 	if s2.Cash.StringFixed(2) != "500.00" || s2.InitialCash.StringFixed(2) != "500.00" {
 		t.Fatalf("expected reconciled $500 budget, got cash=%s init=%s", s2.Cash.StringFixed(2), s2.InitialCash.StringFixed(2))
 	}
+
+	// If real broker available cash ($220) is smaller than configured cap ($500),
+	// BudgetRemainingUSD MUST clamp to real broker available cash ($220).
+	eng.mu.Lock()
+	eng.brokerInfoByMkt["us"] = BrokerAccountInfo{Connected: true, Currency: "USD", AvailableCash: decimal.NewFromInt(220)}
+	eng.mu.Unlock()
+	s3 := eng.SnapshotState()
+	if s3.BudgetRemainingUSD.StringFixed(2) != "220.00" {
+		t.Fatalf("expected BudgetRemainingUSD clamped to broker cash 220.00, got %s", s3.BudgetRemainingUSD.StringFixed(2))
+	}
 }

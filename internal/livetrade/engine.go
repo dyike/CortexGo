@@ -159,6 +159,13 @@ func NewEngine(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service
 		NewOpenAIResponsesClient(cfgMgr),
 	)
 	e.broker = NewLongbridgeBroker(cfgMgr)
+	if cfg := cfgMgr.Get(); cfg.IsLongbridgeExecution() && cfg.IsLongbridgeConfigured() {
+		go func() {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer sCancel()
+			_, _ = e.SyncBrokerInfo(sCtx)
+		}()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.watchCancel = cancel
 	go e.watchSessions(ctx)
@@ -1489,6 +1496,12 @@ func (e *Engine) SnapshotState() EngineSnapshot {
 	}
 	if cash.LessThan(budgetRem) {
 		budgetRem = cash
+	}
+	if cfg.IsLongbridgeExecution() && brokerInfo.Connected && brokerInfo.AvailableCash.LessThan(budgetRem) {
+		budgetRem = brokerInfo.AvailableCash
+		if budgetRem.IsNegative() {
+			budgetRem = decimal.Zero
+		}
 	}
 	execMode := config.LiveModeLocal
 	if cfg.IsLongbridgeExecution() {
