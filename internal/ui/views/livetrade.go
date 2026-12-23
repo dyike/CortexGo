@@ -648,9 +648,6 @@ func (p *LiveTradePage) renderTopBar(cx *el.Context) el.Element {
 			el.Text(title).TextSize(16).Bold().MaxLines(1).NoShrink().TextColor(theme.Text),
 			p.renderMarketSwitchPill(),
 			el.Text(closedNote).TextSize(12).MaxLines(1).TextColor(theme.Muted), el.Div().Grow())
-		if p.expandedPane != "" {
-			bar.Child(p.renderZoomButton(cx, p.expandedPane))
-		}
 		if p.openSettings != nil && !cfg.IsLongbridgeConfigured() {
 			bar.Child(kit.Button("配置长桥", func() { p.openSettings("livetrade") }).Variant(kit.ButtonGhost).Size(28).Render(cx))
 		}
@@ -721,9 +718,6 @@ func (p *LiveTradePage) renderTopBar(cx *el.Context) el.Element {
 	}
 
 	right := el.Div().Row().Items(el.Center).Gap(6).NoShrink()
-	if p.expandedPane != "" {
-		right.Child(p.renderZoomButton(cx, p.expandedPane))
-	}
 	if p.openSettings != nil && !cfg.IsLongbridgeConfigured() {
 		right.Child(kit.Button("配置长桥", func() { p.openSettings("livetrade") }).Variant(kit.ButtonSecondary).Size(28).Render(cx))
 	} else {
