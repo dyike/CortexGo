@@ -879,12 +879,12 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 	qbAmt, qbLabel := p.quickBuySpec()
 	// Row 1: Selected symbol live quote readout + add-symbol input + chart view toggle + zoom button
 	selCode := market.DisplayCode(p.selectedSymbol)
-	tickerHeader := el.Div().Row().Items(el.Center).Gap(8).Child(
+	tickerHeader := el.Div().Grow().MinW(el.Dp(0)).Row().Items(el.Center).Gap(6).Child(
 		el.Text(selCode).TextSize(14).Bold().Mono().MaxLines(1).NoShrink().TextColor(theme.Text),
 	)
 	if selName := p.symName(p.selectedSymbol); selName != "" {
 		tickerHeader.Child(
-			el.Text(selName).TextSize(13).Bold().MaxLines(1).NoShrink().TextColor(theme.Muted),
+			el.Text(selName).TextSize(13).Bold().MaxLines(1).TextColor(theme.Muted),
 		)
 	}
 	if sq, ok := p.snap.Quotes[p.selectedSymbol]; ok && sq.Last.IsPositive() {
@@ -894,7 +894,7 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 			el.Text(cs+sq.Last.StringFixed(2)).TextSize(13).Bold().Mono().MaxLines(1).NoShrink().TextColor(col),
 			el.Text(fmt.Sprintf("%+.2f%%", chg)).TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(col),
 		)
-		if sq.Bid1.IsPositive() && sq.Ask1.IsPositive() {
+		if p.expandedPane == "chart" && sq.Bid1.IsPositive() && sq.Ask1.IsPositive() {
 			tickerHeader.Child(
 				el.Text(fmt.Sprintf("Bid %s / Ask %s", sq.Bid1.StringFixed(2), sq.Ask1.StringFixed(2))).
 					TextSize(11).Mono().MaxLines(1).NoShrink().TextColor(theme.Muted),
@@ -902,18 +902,22 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 		}
 	}
 
-	controls := el.Div().Row().Items(el.Center).Gap(6).NoShrink()
+	controls := el.Div().Row().Items(el.Center).Gap(5).NoShrink()
 	if !p.snap.MarketClosed {
 		controls.Child(
 			kit.Button(qbLabel, func() { p.quickBuy(p.selectedSymbol, qbAmt) }).Variant(kit.ButtonSecondary).Size(26).Render(cx),
-			el.Div().W(el.Dp(116)).Child(p.addSymInput.Render(cx)),
+			el.Div().W(el.Dp(96)).Child(p.addSymInput.Render(cx)),
 		)
 	}
 	if p.onOpenKLine != nil && p.selectedSymbol != "" {
 		selSym := p.selectedSymbol
 		selName := p.symName(selSym)
 		controls.Child(
-			kit.Button("深度K线", func() { p.onOpenKLine(selSym, selName) }).Variant(kit.ButtonGhost).Size(26).Render(cx),
+			el.Div().W(el.Dp(26)).H(el.Dp(26)).Rounded(theme.RadiusMd).Bg(theme.Subtle).Border(1, theme.Border).
+				NoShrink().Focusable(false).Items(el.Center).Justify(el.Center).
+				Hover(func(st *el.Style) { st.Bg(theme.Highlight) }).
+				OnClick(func() { p.onOpenKLine(selSym, selName) }).
+				Child(kit.Icon(kit.IconExternalLink).Size(14).Color(theme.Muted).Render(cx)),
 		)
 	}
 	controls.Child(p.chartToggle.Render(cx), p.renderZoomButton(cx, "chart"))

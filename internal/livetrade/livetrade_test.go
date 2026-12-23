@@ -1140,4 +1140,21 @@ func TestPerMarketIsolationHKAndUS(t *testing.T) {
 	if _, err := eng.ToggleLiveSubscription("sh600519"); err == nil {
 		t.Fatalf("expected CN A-share live subscription to return clear error")
 	}
+
+	// Raising budget cap in config must immediately reconcile SQLite InitialCash & Cash
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveExecutionMode = config.LiveModeLongbridge
+		c.LiveMaxBudgetUSD = 100
+	})
+	eng.RefreshMode()
+	s1 := eng.SnapshotState()
+	if s1.Cash.StringFixed(2) != "100.00" || s1.InitialCash.StringFixed(2) != "100.00" {
+		t.Fatalf("expected initial $100 budget, got cash=%s init=%s", s1.Cash.StringFixed(2), s1.InitialCash.StringFixed(2))
+	}
+	_ = cfgMgr.Update(func(c *config.Config) { c.LiveMaxBudgetUSD = 500 })
+	eng.RefreshMode()
+	s2 := eng.SnapshotState()
+	if s2.Cash.StringFixed(2) != "500.00" || s2.InitialCash.StringFixed(2) != "500.00" {
+		t.Fatalf("expected reconciled $500 budget, got cash=%s init=%s", s2.Cash.StringFixed(2), s2.InitialCash.StringFixed(2))
+	}
 }

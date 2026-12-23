@@ -266,6 +266,15 @@ func (d *DB) UpdateLiveBenchmarkBase(accountID int64, basePrice string) error {
 	return err
 }
 
+// UpdateLiveAccountBudget adjusts a live account's initial budget and available cash
+// without clearing open positions, trades, or decision history.
+func (d *DB) UpdateLiveAccountBudget(accountID int64, initialCash, cash string) error {
+	_, err := d.sql.Exec(`
+		UPDATE live_accounts SET initial_cash = ?, cash = ?, updated_at = ? WHERE id = ?
+	`, initialCash, cash, time.Now().Unix(), accountID)
+	return err
+}
+
 // ResetLiveAccount clears positions, trades, decisions, and equity points and resets cash.
 func (d *DB) ResetLiveAccount(accountID int64, initialCash, benchmarkSymbol string) error {
 	tx, err := d.sql.Begin()

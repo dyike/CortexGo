@@ -333,13 +333,26 @@ func (e *Engine) loadActiveAccount() storage.LiveAccount {
 	cfg := e.cfgMgr.Get()
 	mkt := e.activeMarket(e.now())
 	name, initCashF := e.activeAccountName(cfg, mkt)
-	initCash := decimal.NewFromFloat(initCashF).StringFixed(6)
+	targetInit := decimal.NewFromFloat(initCashF).Round(6)
+	initCash := targetInit.StringFixed(6)
 	acc, err := e.db.GetOrCreateLiveAccount(name, initCash, cfg.BenchmarkFor(mkt))
 	if err != nil {
 		e.mu.RLock()
 		fallback := e.account
 		e.mu.RUnlock()
 		return fallback
+	}
+	if curInit, err := decimal.NewFromString(acc.InitialCash); err == nil && targetInit.IsPositive() && !curInit.Equal(targetInit) {
+		delta := targetInit.Sub(curInit)
+		curCash, _ := decimal.NewFromString(acc.Cash)
+		nextCash := curCash.Add(delta).Round(6)
+		if nextCash.IsNegative() {
+			nextCash = decimal.Zero
+		}
+		if err := e.db.UpdateLiveAccountBudget(acc.ID, targetInit.StringFixed(6), nextCash.StringFixed(6)); err == nil {
+			acc.InitialCash = targetInit.StringFixed(6)
+			acc.Cash = nextCash.StringFixed(6)
+		}
 	}
 	return acc
 }
