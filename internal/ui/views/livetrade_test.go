@@ -177,4 +177,57 @@ func TestLiveTradePageSwitchMarketAndDiscoverUI(t *testing.T) {
 		t.Fatalf("expected US discoveries after scan, got %+v", page.snap.Discoveries)
 	}
 	capture("discover_us_dark.png")
+
+	// Also capture full non-expanded workspace at standard 1280x800 inner size (1060x720) with 60 K-line bars!
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveWatchlist = []string{
+			"usNVDA", "usAAPL", "usTSLA", "usMSFT", "usMETA", "usAMZN",
+			"usAMD", "usPLTR", "usXLE", "usPSQ", "usTLT", "usXOM", "usCVX", "usIBIT", "usMSTR",
+		}
+	})
+	page.snap = eng.SnapshotState()
+	page.expandedPane = ""
+	bars := make([]market.KLineBar, 60)
+	base := 134.0
+	for i := range bars {
+		o := base + float64(i%7-3)*0.4
+		c := o + float64((i*3)%5-2)*0.35
+		hi := o
+		if c > hi {
+			hi = c
+		}
+		lo := o
+		if c < lo {
+			lo = c
+		}
+		bars[i] = market.KLineBar{
+			Time:      now.Add(time.Duration(i-60) * 5 * time.Minute).Format("2006-01-02 15:04"),
+			Open:      o,
+			High:      hi + 0.4,
+			Low:       lo - 0.35,
+			Close:     c,
+			Volume:    float64(100000 + i*1500),
+			ChangePct: (c - o) / o * 100,
+		}
+		base = c
+	}
+	page.chartView.SetBars(bars)
+	page.chartLoading = false
+	page.chartErr = ""
+
+	wStd := window.OpenHeadless(window.Options{
+		Title:   "LiveTrade Standard 1280x800 Inner",
+		Width:   1060,
+		Height:  720,
+		Content: el.Root(page),
+	})
+	defer wStd.Close()
+	_, _ = wStd.Screenshot() // prime LastSize geometry
+	pngStd, err := wStd.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot(std): %v", err)
+	}
+	if saveDir != "" {
+		_ = os.WriteFile(filepath.Join(saveDir, "workspace_1280x800.png"), pngStd, 0o644)
+	}
 }

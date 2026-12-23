@@ -547,15 +547,38 @@ func (p *LiveTradePage) inspectTrade(tradeID int64) {
 	p.selectedAud = &aud
 }
 
-// Render builds a clean, high-contrast live trading workspace on top of theme.Bg.
+// Render builds a clean, responsive live trading workspace on top of theme.Bg.
 func (p *LiveTradePage) Render(cx *el.Context) el.Element {
 	mc := ui.GetMarketColors("us")
 	if p.expandedPane != "" {
 		cx.Shortcut("escape", func() { p.expandedPane = "" })
 	}
 
+	vpW, vpH := cx.ViewportSize()
+	if vpW <= 0 {
+		vpW = 1280
+	}
+	if vpH <= 0 {
+		vpH = 800
+	}
+	roomW, _ := cx.LastSize("livetrade-root")
+	if roomW <= 0 {
+		roomW = vpW - 210
+		if roomW < 720 {
+			roomW = vpW
+		}
+	}
+	rightW := float32(368)
+	if roomW < 1180 {
+		rightW = 324
+	}
+	leftW := roomW - rightW - 36
+	if p.expandedPane == "ledger" {
+		leftW = roomW - 24
+	}
+
 	topBar := p.renderTopBar(cx)
-	room := el.Div().HFull().Bg(theme.Bg).P(14).Gap(12).Items(el.Stretch).Child(topBar)
+	room := el.Div().ID("livetrade-root").HFull().Bg(theme.Bg).P(12).Gap(10).Items(el.Stretch).Child(topBar)
 
 	switch p.expandedPane {
 	case "chart":
@@ -564,22 +587,22 @@ func (p *LiveTradePage) Render(cx *el.Context) el.Element {
 		))
 	case "ledger":
 		room.Child(el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Items(el.Stretch).Child(
-			p.renderLedgerCard(cx, mc),
+			p.renderLedgerCard(cx, mc, leftW, vpH),
 		))
 	case "ai":
 		room.Child(el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Items(el.Stretch).Child(
-			p.renderAIPanel(cx),
+			p.renderAIPanel(cx, roomW),
 		))
 	default:
 		summary := p.renderSummaryStrip(mc)
-		leftCol := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Gap(12).Items(el.Stretch).Child(
+		leftCol := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Gap(10).Items(el.Stretch).Child(
 			p.renderChartCard(cx, mc),
-			p.renderLedgerCard(cx, mc),
+			p.renderLedgerCard(cx, mc, leftW, vpH),
 		)
-		rightCol := el.Div().W(el.Dp(376)).NoShrink().MinH(el.Dp(0)).Gap(12).Items(el.Stretch).Child(
-			p.renderAIPanel(cx),
+		rightCol := el.Div().W(el.Dp(rightW)).NoShrink().MinH(el.Dp(0)).Gap(10).Items(el.Stretch).Child(
+			p.renderAIPanel(cx, rightW),
 		)
-		body := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Row().Gap(12).Items(el.Stretch).Child(leftCol, rightCol)
+		body := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Row().Gap(10).Items(el.Stretch).Child(leftCol, rightCol)
 		room.Child(summary, body)
 	}
 
@@ -789,18 +812,18 @@ func (p *LiveTradePage) renderSummaryStrip(mc ui.MarketColors) el.Element {
 		cs, p.snap.Cash.StringFixed(2), cs, p.snap.MarketValue.StringFixed(2), p.snap.PositionWeightPct)
 	if p.snap.ExecutionMode == config.LiveModeLongbridge {
 		card1Title = fmt.Sprintf("限额净值（上限 %s%s）", cs, p.snap.BudgetCapUSD.StringFixed(0))
-		card1Foot = fmt.Sprintf("限额剩余 %s%s · 持仓 %s%s", cs, p.snap.BudgetRemainingUSD.StringFixed(2), cs, p.snap.MarketValue.StringFixed(2))
+		card1Foot = fmt.Sprintf("剩余 %s%s · 持仓 %s%s", cs, p.snap.BudgetRemainingUSD.StringFixed(2), cs, p.snap.MarketValue.StringFixed(2))
 		if p.snap.BrokerInfo.Connected && p.snap.BrokerInfo.AvailableCash.IsPositive() {
-			card1Foot += fmt.Sprintf(" · 长桥可用 %s%s", cs, p.snap.BrokerInfo.AvailableCash.StringFixed(0))
+			card1Foot += " · 券商 " + formatCompactCash(cs, p.snap.BrokerInfo.AvailableCash)
 		}
 	}
-	card1 := el.Div().Grow().Px(14).Py(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(4).Items(el.Stretch).Child(
-		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-			el.Text(card1Title).TextSize(11).TextColor(theme.Muted),
-			el.Text(fmt.Sprintf("%s (%+.2f%%)", signedMoney(cs, p.snap.TotalPnL.StringFixed(2)), p.snap.TotalReturnPct)).TextSize(11).Mono().Bold().TextColor(retCol),
+	card1 := el.Div().Grow().MinW(el.Dp(0)).Px(12).Py(9).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(3).Items(el.Stretch).Child(
+		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
+			el.Text(card1Title).TextSize(11).MaxLines(1).TextColor(theme.Muted),
+			el.Text(fmt.Sprintf("%s (%+.2f%%)", signedMoney(cs, p.snap.TotalPnL.StringFixed(2)), p.snap.TotalReturnPct)).TextSize(11).Mono().Bold().MaxLines(1).NoShrink().TextColor(retCol),
 		),
-		el.Text(cs+p.snap.TotalEquity.StringFixed(2)).TextSize(22).Mono().Bold().TextColor(theme.Text),
-		el.Text(card1Foot).TextSize(11).Mono().TextColor(theme.Muted),
+		el.Text(cs+p.snap.TotalEquity.StringFixed(2)).TextSize(21).Mono().Bold().MaxLines(1).TextColor(theme.Text),
+		el.Text(card1Foot).TextSize(10).Mono().MaxLines(1).TextColor(theme.Muted),
 	)
 
 	// Card 2: Mini Equity vs Benchmark
@@ -842,7 +865,7 @@ func (p *LiveTradePage) renderSummaryStrip(mc ui.MarketColors) el.Element {
 		el.Text(p.snap.LatestStance).TextSize(12).MaxLines(2).TextColor(theme.Text),
 	)
 
-	return el.Div().H(el.Dp(92)).Row().Gap(12).Items(el.Stretch).Child(card1, card2, card3)
+	return el.Div().H(el.Dp(84)).Row().Gap(10).Items(el.Stretch).Child(card1, card2, card3)
 }
 
 func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.Element {
@@ -904,7 +927,7 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 		}
 	}
 
-	pills := el.Div().Row().Wrap().Items(el.Center).Gap(6)
+	pills := el.Div().MaxH(el.Dp(54)).ScrollY().Row().Wrap().Items(el.Center).Gap(5)
 	for _, sym := range chipSymbols {
 		canon := sym
 		code := market.DisplayCode(canon)
@@ -922,7 +945,7 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 			pctCol = mc.DeltaColor(q.ChangePct())
 		}
 
-		chip := el.Div().Px(9).Py(4).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).NoShrink().Row().Items(el.Center).Gap(4).OnClick(func() {
+		chip := el.Div().Px(7).Py(3).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).NoShrink().Row().Items(el.Center).Gap(4).OnClick(func() {
 			p.selectSymbol(canon)
 		})
 		if heldMap[canon] {
@@ -978,35 +1001,40 @@ func (p *LiveTradePage) renderChartCard(cx *el.Context, mc ui.MarketColors) el.E
 				el.Text(hint).TextSize(11).TextColor(theme.Muted),
 			)
 		} else {
-			body = el.Div().Grow().MinH(el.Dp(245)).Items(el.Stretch).Child(p.chartView.Render(cx))
+			body = el.Div().Grow().MinH(el.Dp(0)).Items(el.Stretch).Child(p.chartView.Render(cx))
 		}
 	}
 
-	return el.Div().Grow().MinH(el.Dp(320)).P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(8).Items(el.Stretch).Child(
+	return el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).P(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(6).Items(el.Stretch).Child(
 		headerRow,
 		pills,
 		body,
 	)
 }
 
-func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.Element {
+func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors, leftW, vpH float32) el.Element {
 	cs := p.currSym()
 	bench := p.benchLabel()
 	qbAmt, qbLabel := p.quickBuySpec()
-	rightCtrl := el.Div().Row().Items(el.Center).Gap(6)
-	if p.ledgerTab == "discover" {
+	compact := p.expandedPane != "ledger" && leftW < 840
+
+	rightCtrl := el.Div().Row().Items(el.Center).Gap(6).NoShrink()
+	if p.ledgerTab == "discover" && !compact {
 		rightCtrl.Child(
 			kit.Button("舆情选股", p.runSentimentScan).Loading(p.sentimentScanning).Variant(kit.ButtonSecondary).Size(24).Render(cx),
 			kit.Button("行情扫描", p.runDiscover).Loading(p.discovering).Variant(kit.ButtonGhost).Size(24).Render(cx),
 		)
 	}
 	rightCtrl.Child(p.ledgerToggle.Render(cx), p.renderZoomButton(cx, "ledger"))
-	ledgerTitle := "模拟账本（SQLite 持久化）"
+	ledgerTitle := fmt.Sprintf("模拟账本 (%s)", p.snap.Currency)
 	if p.snap.ExecutionMode == config.LiveModeLongbridge {
-		ledgerTitle = fmt.Sprintf("长桥限额账本（%s · SQLite 持久化）", p.snap.Currency)
+		ledgerTitle = fmt.Sprintf("长桥限额账本 (%s)", p.snap.Currency)
 	}
-	header := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-		el.Text(ledgerTitle).TextSize(13).Bold().TextColor(theme.Text),
+	if !compact {
+		ledgerTitle += " · SQLite"
+	}
+	header := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).Child(
+		el.Text(ledgerTitle).TextSize(13).Bold().MaxLines(1).NoShrink().TextColor(theme.Text),
 		rightCtrl,
 	)
 
@@ -1017,7 +1045,20 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 			actW = el.Dp(152)
 		}
 		list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(5).Items(el.Stretch)
-		if p.snap.Sentiment.Summary != "" {
+		if compact {
+			subBar := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(8).Child(
+				el.Div().Row().Items(el.Center).Gap(6).NoShrink().Child(
+					kit.Button("舆情选股", p.runSentimentScan).Loading(p.sentimentScanning).Variant(kit.ButtonSecondary).Size(22).Render(cx),
+					kit.Button("行情扫描", p.runDiscover).Loading(p.discovering).Variant(kit.ButtonGhost).Size(22).Render(cx),
+				),
+			)
+			if p.snap.Sentiment.Summary != "" {
+				subBar.Child(el.Text("主线："+p.snap.Sentiment.Summary).TextSize(10).MaxLines(1).Grow().MinW(el.Dp(0)).TextColor(theme.Muted))
+			} else {
+				subBar.Child(el.Text("点击右上角图标可全屏查看完整逻辑").TextSize(10).MaxLines(1).TextColor(theme.Muted))
+			}
+			list.Child(subBar)
+		} else if p.snap.Sentiment.Summary != "" {
 			list.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusMd).Bg(theme.Bg).Border(1, theme.Border).Row().Items(el.Center).Gap(8).Child(
 				el.Text("舆情主线").TextSize(10).Bold().MaxLines(1).NoShrink().TextColor(theme.PrimaryText),
 				el.Text(p.snap.Sentiment.Summary).TextSize(11).MaxLines(1).Grow().MinW(el.Dp(0)).TextColor(theme.Text),
@@ -1028,21 +1069,30 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 			if p.discovering || p.sentimentScanning {
 				msg = fmt.Sprintf("正在扫描 7x24 舆情快讯与%s行情…", p.marketTitle())
 			}
-			list.Child(el.Div().Py(24).Items(el.Center).Child(
+			list.Child(el.Div().Py(20).Items(el.Center).Child(
 				el.Text(msg).TextSize(12).TextColor(theme.Muted),
 			))
 		} else {
-			// Fixed-width tabular header row
-			list.Child(el.Div().Px(10).Py(3).Row().Items(el.Center).Gap(10).Child(
-				el.Div().W(el.Dp(74)).NoShrink().Child(el.Text("代码").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(96)).NoShrink().Child(el.Text("名称").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(62)).NoShrink().Items(el.Center).Child(el.Text("标签").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(82)).NoShrink().Row().Justify(el.End).Child(el.Text("现价").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(62)).NoShrink().Row().Justify(el.End).Child(el.Text("涨跌幅").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(66)).NoShrink().Row().Justify(el.End).Child(el.Text("相对"+bench).TextSize(10).MaxLines(1).TextColor(theme.Muted)),
-				el.Div().Grow().MinW(el.Dp(0)).Child(el.Text("入选逻辑").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(actW).NoShrink().Items(el.Center).Child(el.Text("操作").TextSize(10).TextColor(theme.Muted)),
-			))
+			// Responsive fixed-width tabular header row
+			hdrRow := el.Div().Px(10).Py(3).Row().Items(el.Center).Gap(8).Child(
+				el.Div().W(el.Dp(72)).NoShrink().Child(el.Text("代码").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+			)
+			if compact {
+				hdrRow.Child(el.Div().Grow().MinW(el.Dp(64)).Child(el.Text("名称").TextSize(10).MaxLines(1).TextColor(theme.Muted)))
+			} else {
+				hdrRow.Child(el.Div().W(el.Dp(96)).NoShrink().Child(el.Text("名称").TextSize(10).MaxLines(1).TextColor(theme.Muted)))
+			}
+			hdrRow.Child(
+				el.Div().W(el.Dp(62)).NoShrink().Items(el.Center).Child(el.Text("标签").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(78)).NoShrink().Row().Justify(el.End).Child(el.Text("现价").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(60)).NoShrink().Row().Justify(el.End).Child(el.Text("涨跌幅").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(64)).NoShrink().Row().Justify(el.End).Child(el.Text("相对"+bench).TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+			)
+			if !compact {
+				hdrRow.Child(el.Div().Grow().MinW(el.Dp(0)).Child(el.Text("入选逻辑").TextSize(10).MaxLines(1).TextColor(theme.Muted)))
+			}
+			hdrRow.Child(el.Div().W(actW).NoShrink().Items(el.Center).Child(el.Text("操作").TextSize(10).MaxLines(1).TextColor(theme.Muted)))
+			list.Child(hdrRow)
 
 			accentBorder := color.NRGBA{R: theme.Primary.R, G: theme.Primary.G, B: theme.Primary.B, A: 0x66}
 			accentHover := color.NRGBA{R: theme.Primary.R, G: theme.Primary.G, B: theme.Primary.B, A: 0x52}
@@ -1087,36 +1137,47 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 						),
 					)
 				}
-				list.Child(el.Div().Px(10).Py(6).Rounded(theme.RadiusMd).Bg(theme.Subtle).Focusable(false).Row().Items(el.Center).Gap(10).
+				rowEl := el.Div().Px(10).Py(6).Rounded(theme.RadiusMd).Bg(theme.Subtle).Focusable(false).Row().Items(el.Center).Gap(8).
 					Hover(func(st *el.Style) { st.Bg(theme.SubtleHover) }).
 					OnClick(func() {
 						p.selectSymbol(item.Symbol)
 					}).Child(
-					el.Div().W(el.Dp(74)).NoShrink().Child(
+					el.Div().W(el.Dp(72)).NoShrink().Child(
 						el.Text(market.DisplayCode(item.Symbol)).TextSize(12).Bold().Mono().MaxLines(1).TextColor(theme.Text),
 					),
-					el.Div().W(el.Dp(96)).NoShrink().Child(
+				)
+				if compact {
+					rowEl.Child(el.Div().Grow().MinW(el.Dp(64)).Child(
 						el.Text(itemName).TextSize(12).Bold().MaxLines(1).TextColor(theme.Text),
-					),
+					))
+				} else {
+					rowEl.Child(el.Div().W(el.Dp(96)).NoShrink().Child(
+						el.Text(itemName).TextSize(12).Bold().MaxLines(1).TextColor(theme.Text),
+					))
+				}
+				rowEl.Child(
 					el.Div().W(el.Dp(62)).NoShrink().Items(el.Center).Child(
 						el.Div().Px(6).Py(2).Rounded(theme.RadiusSm).Bg(theme.Surface).Border(1, theme.Border).Child(
 							el.Text(item.Tag).TextSize(10).MaxLines(1).TextColor(theme.PrimaryText),
 						),
 					),
-					el.Div().W(el.Dp(82)).NoShrink().Row().Justify(el.End).Child(
+					el.Div().W(el.Dp(78)).NoShrink().Row().Justify(el.End).Child(
 						el.Text(cs+item.Last.StringFixed(2)).TextSize(11).Mono().MaxLines(1).TextColor(theme.Text),
 					),
-					el.Div().W(el.Dp(62)).NoShrink().Row().Justify(el.End).Child(
+					el.Div().W(el.Dp(60)).NoShrink().Row().Justify(el.End).Child(
 						el.Text(fmt.Sprintf("%+.2f%%", item.ChangePct)).TextSize(11).Mono().Bold().MaxLines(1).TextColor(chgCol),
 					),
-					el.Div().W(el.Dp(66)).NoShrink().Row().Justify(el.End).Child(
+					el.Div().W(el.Dp(64)).NoShrink().Row().Justify(el.End).Child(
 						el.Text(fmt.Sprintf("%+.2f%%", item.RelVsQQQ)).TextSize(11).Mono().MaxLines(1).TextColor(relCol),
 					),
-					el.Div().Grow().MinW(el.Dp(0)).Child(
+				)
+				if !compact {
+					rowEl.Child(el.Div().Grow().MinW(el.Dp(0)).Child(
 						el.Text(item.Reason).TextSize(10).MaxLines(1).TextColor(theme.Muted),
-					),
-					actions,
-				))
+					))
+				}
+				rowEl.Child(actions)
+				list.Child(rowEl)
 			}
 		}
 		content = list
@@ -1194,14 +1255,16 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 		}
 		rows.Child(cashRow)
 
-		donutSize := el.Dp(108)
+		donutSize := el.Dp(104)
 		if p.expandedPane == "ledger" {
 			donutSize = el.Dp(180)
+		} else if compact {
+			donutSize = el.Dp(92)
 		}
 		donut := el.Div().W(donutSize).H(donutSize).NoShrink().Child(
 			chart.DonutChart(slices, fmt.Sprintf("%.0f%%", p.snap.PositionWeightPct), fmt.Sprintf("持仓 %d 只", len(p.snap.Positions))),
 		)
-		content = el.Div().Grow().MinH(el.Dp(0)).Row().Gap(14).Items(el.Center).Child(rows, donut)
+		content = el.Div().Grow().MinH(el.Dp(0)).Row().Gap(12).Items(el.Center).Child(rows, donut)
 	} else {
 		list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(5).Items(el.Stretch)
 		if len(p.snap.Trades) == 0 {
@@ -1209,14 +1272,18 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 				el.Text("暂无成交记录，点击任意成交可追溯当时的行情快照与 AI 决策").TextSize(12).TextColor(theme.Muted),
 			))
 		} else {
-			list.Child(el.Div().Px(10).Py(3).Row().Items(el.Center).Gap(10).Child(
-				el.Div().W(el.Dp(82)).NoShrink().Child(el.Text("成交时间").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(36)).NoShrink().Child(el.Text("方向").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(74)).NoShrink().Child(el.Text("代码").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(96)).NoShrink().Child(el.Text("名称").TextSize(10).TextColor(theme.Muted)),
-				el.Div().Grow().MinW(el.Dp(0)).Child(el.Text("成交明细").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(86)).NoShrink().Row().Justify(el.End).Child(el.Text("实现盈亏").TextSize(10).TextColor(theme.Muted)),
-				el.Div().W(el.Dp(86)).NoShrink().Row().Justify(el.End).Child(el.Text("决策溯源").TextSize(10).TextColor(theme.Muted)),
+			nameColW := el.Dp(92)
+			if compact {
+				nameColW = el.Dp(74)
+			}
+			list.Child(el.Div().Px(10).Py(3).Row().Items(el.Center).Gap(8).Child(
+				el.Div().W(el.Dp(78)).NoShrink().Child(el.Text("成交时间").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(34)).NoShrink().Child(el.Text("方向").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(70)).NoShrink().Child(el.Text("代码").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(nameColW).NoShrink().Child(el.Text("名称").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().Grow().MinW(el.Dp(0)).Child(el.Text("成交明细").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(78)).NoShrink().Row().Justify(el.End).Child(el.Text("实现盈亏").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
+				el.Div().W(el.Dp(76)).NoShrink().Row().Justify(el.End).Child(el.Text("决策溯源").TextSize(10).MaxLines(1).TextColor(theme.Muted)),
 			))
 			for _, tr := range p.snap.Trades {
 				tCopy := tr
@@ -1244,28 +1311,30 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 					rpnlTxt = signedMoney(cs, rpnl.StringFixed(2))
 					rpnlCol = mc.DeltaColor(rpnlF)
 				}
-				list.Child(el.Div().Px(10).Py(7).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).Row().Items(el.Center).Gap(10).OnClick(func() {
-					p.inspectTrade(tCopy.ID)
-				}).Child(
-					el.Div().W(el.Dp(82)).NoShrink().Child(
+				list.Child(el.Div().Px(10).Py(7).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).Row().Items(el.Center).Gap(8).
+					Hover(func(st *el.Style) { st.Bg(theme.SubtleHover) }).
+					OnClick(func() {
+						p.inspectTrade(tCopy.ID)
+					}).Child(
+					el.Div().W(el.Dp(78)).NoShrink().Child(
 						el.Text(tCopy.ExecutedAt.Local().Format("01-02 15:04")).TextSize(11).Mono().MaxLines(1).TextColor(theme.Muted),
 					),
-					el.Div().W(el.Dp(36)).NoShrink().Child(
+					el.Div().W(el.Dp(34)).NoShrink().Child(
 						el.Text(tCopy.Side).TextSize(11).Bold().MaxLines(1).TextColor(sideCol),
 					),
-					el.Div().W(el.Dp(74)).NoShrink().Child(
+					el.Div().W(el.Dp(70)).NoShrink().Child(
 						el.Text(market.DisplayCode(tCopy.Symbol)).TextSize(12).Bold().Mono().MaxLines(1).TextColor(theme.Text),
 					),
-					el.Div().W(el.Dp(96)).NoShrink().Child(
+					el.Div().W(nameColW).NoShrink().Child(
 						el.Text(trName).TextSize(12).Bold().MaxLines(1).TextColor(theme.Text),
 					),
 					el.Div().Grow().MinW(el.Dp(0)).Child(
 						el.Text(fmt.Sprintf("%s 股 @ %s%s", formatLiveDecimal(tCopy.Shares, shPlaces), cs, formatLiveDecimal(tCopy.FillPrice, 2))).TextSize(11).Mono().MaxLines(1).TextColor(theme.Text),
 					),
-					el.Div().W(el.Dp(86)).NoShrink().Row().Justify(el.End).Child(
+					el.Div().W(el.Dp(78)).NoShrink().Row().Justify(el.End).Child(
 						el.Text(rpnlTxt).TextSize(11).Mono().Bold().MaxLines(1).TextColor(rpnlCol),
 					),
-					el.Div().W(el.Dp(86)).NoShrink().Row().Items(el.Center).Justify(el.End).Gap(3).Child(
+					el.Div().W(el.Dp(76)).NoShrink().Row().Items(el.Center).Justify(el.End).Gap(3).Child(
 						el.Text(fmt.Sprintf("决策 #%d", tCopy.DecisionID)).TextSize(11).MaxLines(1).TextColor(theme.PrimaryText),
 						kit.Icon(kit.IconChevronRight).Size(12).Color(theme.PrimaryText).Render(cx),
 					),
@@ -1278,26 +1347,33 @@ func (p *LiveTradePage) renderLedgerCard(cx *el.Context, mc ui.MarketColors) el.
 		content = list
 	}
 
-	card := el.Div().MinW(el.Dp(0)).P(12).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(8).Items(el.Stretch).Child(
+	card := el.Div().MinW(el.Dp(0)).P(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Gap(6).Items(el.Stretch).Child(
 		header,
 		content,
 	)
 	if p.expandedPane == "ledger" {
 		card.Grow().MinH(el.Dp(0))
 	} else {
-		cardH := el.Dp(176)
-		if p.ledgerTab == "trades" && p.selectedAud != nil {
-			cardH = el.Dp(218)
+		cardH := el.Dp(192)
+		if vpH >= 900 {
+			cardH = el.Dp(224)
 		}
-		card.H(cardH)
+		if p.ledgerTab == "trades" && p.selectedAud != nil {
+			cardH = el.Dp(232)
+		}
+		card.H(cardH).NoShrink()
 	}
 	return card
 }
 
-func (p *LiveTradePage) renderAIPanel(cx *el.Context) el.Element {
-	header := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-		el.Text("AI 交易员思考流").TextSize(14).Bold().TextColor(theme.Text),
-		el.Div().Row().Items(el.Center).Gap(6).Child(
+func (p *LiveTradePage) renderAIPanel(cx *el.Context, panelW float32) el.Element {
+	aiTitle := "AI 交易员思考流"
+	if panelW < 348 {
+		aiTitle = "AI 思考流"
+	}
+	header := el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
+		el.Text(aiTitle).TextSize(13).Bold().MaxLines(1).NoShrink().TextColor(theme.Text),
+		el.Div().Row().Items(el.Center).Gap(6).NoShrink().Child(
 			p.aiToggle.Render(cx),
 			p.renderZoomButton(cx, "ai"),
 		),
@@ -1491,4 +1567,16 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes]) + "…"
+}
+
+func formatCompactCash(currSym string, v decimal.Decimal) string {
+	f, _ := v.Float64()
+	switch {
+	case f >= 1_000_000:
+		return fmt.Sprintf("%s%.2fM", currSym, f/1_000_000)
+	case f >= 10_000:
+		return fmt.Sprintf("%s%.1f万", currSym, f/10_000)
+	default:
+		return currSym + v.StringFixed(0)
+	}
 }
