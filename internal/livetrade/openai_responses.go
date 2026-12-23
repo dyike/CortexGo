@@ -542,14 +542,42 @@ func cleanJSONOutput(raw string) string {
 		}
 		s = strings.TrimSpace(s)
 	}
-	if !strings.HasPrefix(s, "{") {
-		if start := strings.IndexByte(s, '{'); start >= 0 {
-			if end := strings.LastIndexByte(s, '}'); end > start {
-				s = s[start : end+1]
+	// Extract the first balanced top-level JSON object {...}, cleanly stripping
+	// any leading commentary or trailing model artifacts (e.g. </answer>, <|...|>).
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return s
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
 			}
 		}
 	}
-	return s
+	return s[start:]
 }
 
 func readResponsesRawText(r io.Reader, contentType string) (string, error) {

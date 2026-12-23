@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -184,6 +185,7 @@ func (d *DB) migrateLiveTrade() error {
 			FOREIGN KEY(account_id) REFERENCES live_accounts(id) ON DELETE CASCADE
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_live_equity_acc_ts ON live_equity_points(account_id, ts ASC);`,
+		`UPDATE live_accounts SET currency = 'HKD' WHERE name LIKE 'hk_%' AND currency = 'USD';`,
 	}
 	for _, s := range stmts {
 		if _, err := d.sql.Exec(s); err != nil {
@@ -211,11 +213,15 @@ func (d *DB) GetOrCreateLiveAccount(name, initialCash, benchmarkSymbol string) (
 	if err != sql.ErrNoRows {
 		return LiveAccount{}, err
 	}
+	currency := "USD"
+	if strings.HasPrefix(strings.ToLower(name), "hk_") {
+		currency = "HKD"
+	}
 	now := time.Now().Unix()
 	res, err := d.sql.Exec(`
 		INSERT INTO live_accounts(name, currency, initial_cash, cash, benchmark_symbol, benchmark_base_price, created_at, updated_at)
-		VALUES (?, 'USD', ?, ?, ?, '0', ?, ?)
-	`, name, initialCash, initialCash, benchmarkSymbol, now, now)
+		VALUES (?, ?, ?, ?, ?, '0', ?, ?)
+	`, name, currency, initialCash, initialCash, benchmarkSymbol, now, now)
 	if err != nil {
 		return LiveAccount{}, err
 	}
@@ -223,7 +229,7 @@ func (d *DB) GetOrCreateLiveAccount(name, initialCash, benchmarkSymbol string) (
 	return LiveAccount{
 		ID:                 id,
 		Name:               name,
-		Currency:           "USD",
+		Currency:           currency,
 		InitialCash:        initialCash,
 		Cash:               initialCash,
 		BenchmarkSymbol:    benchmarkSymbol,

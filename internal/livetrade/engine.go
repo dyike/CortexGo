@@ -42,6 +42,10 @@ const (
 	defaultMaxSpreadPct        = 1.5
 	defaultMaxPriceDriftPct    = 1.5
 	defaultMaxDailyDrawdownPct = 5.0
+	defaultMaxDailyBuys        = 4
+	defaultSymbolCooldownMin   = 30
+	defaultFlipCooldownMin     = 15
+	defaultHardStopPct         = -1.5
 )
 
 // EngineSnapshot is a thread-safe point-in-time view of the entire live trading room for UI rendering.
@@ -779,8 +783,8 @@ func (e *Engine) RunDecisionCycle(ctx context.Context) (storage.LiveDecision, er
 	if cfg.IsLongbridgeExecution() {
 		budgetBase = cfg.BudgetFor(mkt)
 	}
-	userPrompt := fmt.Sprintf("以下是当前 5 分钟周期收盘时的%s实时行情快照、技术指标与 %s%.2f (%s) 账户状态（JSON）：\n%s\n\n请给出本轮唯一交易决策（BUY / SELL / HOLD）及直播间交易员独白。",
-		mktLabel, cfg.CurrencySymbolFor(mkt), budgetBase, cfg.CurrencyFor(mkt), snapJSON)
+	userPrompt := fmt.Sprintf("以下是当前 %d 分钟周期收盘时的%s实时行情快照、技术指标与 %s%.2f (%s) 账户状态（JSON）：\n%s\n\n请给出本轮唯一交易决策（BUY / SELL / HOLD）及直播间交易员独白。",
+		max(cfg.LiveIntervalMinutes, 1), mktLabel, cfg.CurrencySymbolFor(mkt), budgetBase, cfg.CurrencyFor(mkt), snapJSON)
 
 	// Fetching bars may have crossed the closing bell.
 	if !e.now().Before(close) {
@@ -878,25 +882,30 @@ func (e *Engine) RunDecisionCycle(ctx context.Context) (storage.LiveDecision, er
 			MaxStaleAge:         time.Duration(cfg.LiveStaleSeconds) * time.Second,
 			SlippageBps:         decimal.NewFromFloat(cfg.LiveSlippageBps),
 			FeeRate:             decimal.NewFromFloat(cfg.LiveFeeRate),
-			MinNotionalUSD:      decimal.NewFromInt(1),
+			MinNotionalUSD:      MinOrderNotional(mkt, cfg.IsLongbridgeExecution()),
 			MaxPositionPct:      decimal.NewFromFloat(cfg.LiveMaxPositionPct),
 			MaxSpreadPct:        decimal.NewFromFloat(defaultMaxSpreadPct),
 			MaxPriceDriftPct:    decimal.NewFromFloat(defaultMaxPriceDriftPct),
 			MaxDailyDrawdownPct: decimal.NewFromFloat(defaultMaxDailyDrawdownPct),
 		}
-		_, fillErr := e.executeOrder(ctx, FillRequest{
-			AccountID:        snap.Account.ID,
-			DecisionID:       decID,
-			Side:             action,
-			Symbol:           canonSym,
-			NotionalUSD:      notional,
-			Quote:            fillQuote,
-			SignalPrice:      sigQuote.Last,
-			TotalEquity:      snap.TotalEquity,
-			DailyDrawdownPct: snap.DailyDrawdownPct,
-			AllowedPool:      allowed,
-			Now:              fillNow,
-		}, mcfg)
+		var fillErr error
+		if guardErr := e.checkAntiOvertrading(fillNow, mkt, action, canonSym, snap); guardErr != nil {
+			fillErr = guardErr
+		} else {
+			_, fillErr = e.executeOrder(ctx, FillRequest{
+				AccountID:        snap.Account.ID,
+				DecisionID:       decID,
+				Side:             action,
+				Symbol:           canonSym,
+				NotionalUSD:      notional,
+				Quote:            fillQuote,
+				SignalPrice:      sigQuote.Last,
+				TotalEquity:      snap.TotalEquity,
+				DailyDrawdownPct: snap.DailyDrawdownPct,
+				AllowedPool:      allowed,
+				Now:              fillNow,
+			}, mcfg)
+		}
 		if fillErr != nil {
 			decRow.Status = "rejected"
 			decRow.RejectReason = fillErr.Error()
@@ -1483,6 +1492,11 @@ type snapshotRiskPayload struct {
 	MaxPositionPct       float64 `json:"max_position_pct"`
 	SlippageBps          float64 `json:"slippage_bps"`
 	FeeRate              float64 `json:"fee_rate"`
+	EstPlatformFee       string  `json:"est_platform_fee,omitempty"`
+	MinOrderNotional     string  `json:"min_order_notional,omitempty"`
+	TodayBuyCount        int     `json:"today_buy_count"`
+	MaxDailyBuys         int     `json:"max_daily_buys"`
+	SymbolCooldownMin    int     `json:"symbol_cooldown_min"`
 	RealizedPnLUSD       string  `json:"realized_pnl_usd"`
 }
 
@@ -1490,6 +1504,8 @@ type snapshotTickerPayload struct {
 	Symbol                string  `json:"symbol"`
 	LotSize               int64   `json:"lot_size,omitempty"`
 	OneLotCost            float64 `json:"one_lot_cost,omitempty"`
+	EstRoundTripCostPct   float64 `json:"est_round_trip_cost_pct,omitempty"`
+	CooldownRemainMin     int     `json:"cooldown_remain_min,omitempty"`
 	Last                  float64 `json:"last"`
 	Bid1                  float64 `json:"bid1"`
 	Ask1                  float64 `json:"ask1"`
@@ -1615,6 +1631,7 @@ func (e *Engine) buildTickerPayload(ctx context.Context, now time.Time, staleAge
 		Volume:      q.Volume,
 		Stale:       q.IsStale(now, staleAge),
 	}
+	cfg := e.cfgMgr.Get()
 	_, symMkt := market.NormalizeSymbol(canon)
 	mktCode := config.LiveMarketUS
 	if symMkt == market.MarketHK {
@@ -1625,6 +1642,28 @@ func (e *Engine) buildTickerPayload(ctx context.Context, now time.Time, staleAge
 			tp.OneLotCost = finiteOrZero(lastF * float64(lot))
 		}
 	}
+	// Estimate realistic all-in round-trip friction % on a typical position size for this ticker
+	typicalNotional := MinOrderNotional(mktCode, cfg.IsLongbridgeExecution())
+	if symMkt == market.MarketHK {
+		if tp.OneLotCost > 0 && decimal.NewFromFloat(tp.OneLotCost).GreaterThan(typicalNotional) {
+			typicalNotional = decimal.NewFromFloat(tp.OneLotCost)
+		}
+		if typicalNotional.LessThan(decimal.NewFromInt(10000)) {
+			typicalNotional = decimal.NewFromInt(10000)
+		}
+	} else {
+		typicalNotional = decimal.NewFromFloat(cfg.BudgetFor(mktCode) * 0.30)
+		if lastF > 0 && decimal.NewFromFloat(lastF).GreaterThan(typicalNotional) {
+			typicalNotional = decimal.NewFromFloat(lastF)
+		}
+	}
+	tp.EstRoundTripCostPct = EstimateRoundTripCostPct(
+		canon,
+		typicalNotional,
+		cfg.IsLongbridgeExecution(),
+		decimal.NewFromFloat(cfg.LiveSlippageBps),
+		decimal.NewFromFloat(cfg.LiveFeeRate),
+	)
 	barCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	bars, err := e.Candlesticks(barCtx, canon, market.Period5m, 40)
 	cancel()
@@ -1718,7 +1757,9 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 			break
 		}
 		q := snap.Quotes[canon]
-		tickers = append(tickers, e.buildTickerPayload(ctx, now, staleAge, canon, q))
+		tp := e.buildTickerPayload(ctx, now, staleAge, canon, q)
+		tp.CooldownRemainMin = symbolCooldownRemainMin(now, canon, snap.Trades)
+		tickers = append(tickers, tp)
 	}
 
 	var benchPayload *snapshotTickerPayload
@@ -1778,6 +1819,17 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 		}
 	}
 
+	todayBuys := countTodayBuys(now, loc, snap.Trades)
+	minOrdNotional := MinOrderNotional(mkt, cfg.IsLongbridgeExecution())
+	estPlatFee := "0"
+	if cfg.IsLongbridgeExecution() {
+		if config.IsHKMarket(mkt) {
+			estPlatFee = "HK$15/笔 + 正股0.10%双边印花税 + 规费(ETF免印花税)"
+		} else {
+			estPlatFee = "$0.99/笔 + 规费"
+		}
+	}
+
 	return marketSnapshotPayload{
 		Market:    mkt,
 		Currency:  cfg.CurrencyFor(mkt),
@@ -1799,6 +1851,11 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 			MaxPositionPct:       cfg.LiveMaxPositionPct,
 			SlippageBps:          cfg.LiveSlippageBps,
 			FeeRate:              cfg.LiveFeeRate,
+			EstPlatformFee:       estPlatFee,
+			MinOrderNotional:     minOrdNotional.StringFixed(0),
+			TodayBuyCount:        todayBuys,
+			MaxDailyBuys:         defaultMaxDailyBuys,
+			SymbolCooldownMin:    defaultSymbolCooldownMin,
 			RealizedPnLUSD:       snap.RealizedPnLUSD.StringFixed(2),
 		},
 		Sentiment:       sentPayload,
@@ -1814,6 +1871,88 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 		RecentDecisions: recentDecs,
 		Watchlist:       tickers,
 	}
+}
+
+func (e *Engine) checkAntiOvertrading(now time.Time, mkt, action, canonSym string, snap EngineSnapshot) error {
+	loc := marketLocation(mkt)
+	switch action {
+	case "BUY":
+		todayBuys := countTodayBuys(now, loc, snap.Trades)
+		if todayBuys >= defaultMaxDailyBuys {
+			return fmt.Errorf("触发防高频风控：今日已开仓 %d 笔（上限 %d 笔），禁止继续频繁开仓", todayBuys, defaultMaxDailyBuys)
+		}
+		// Per-symbol cooldown: block splitting orders into consecutive bars or rapid re-entry
+		for _, tr := range snap.Trades {
+			if tr.Symbol == canonSym {
+				elapsed := now.Sub(tr.ExecutedAt)
+				if elapsed >= 0 && elapsed < time.Duration(defaultSymbolCooldownMin)*time.Minute {
+					return fmt.Errorf("触发冷却风控：%s 距离上次成交仅 %.0f 分钟（冷却 %d 分钟），禁止拆单连加或频繁反手",
+						market.DisplayCode(canonSym), elapsed.Minutes(), defaultSymbolCooldownMin)
+				}
+				break
+			}
+		}
+		// Global direction-flip cooldown: after any SELL, wait 15m before opening a new BUY
+		for _, tr := range snap.Trades {
+			if tr.Side == "SELL" {
+				elapsed := now.Sub(tr.ExecutedAt)
+				if elapsed >= 0 && elapsed < time.Duration(defaultFlipCooldownMin)*time.Minute {
+					return fmt.Errorf("触发反手冷静期：刚平仓 %s 仅 %.0f 分钟（冷静期 %d 分钟），禁止立刻反手追单",
+						market.DisplayCode(tr.Symbol), elapsed.Minutes(), defaultFlipCooldownMin)
+				}
+				break
+			}
+		}
+	case "SELL":
+		// Minimum hold protection: block churning a freshly bought position within 30m
+		// UNLESS it hits hard stop-loss (<= -1.5%) or is in the final 20m closing bell.
+		for _, tr := range snap.Trades {
+			if tr.Symbol == canonSym && tr.Side == "BUY" {
+				elapsed := now.Sub(tr.ExecutedAt)
+				if elapsed >= 0 && elapsed < time.Duration(defaultSymbolCooldownMin)*time.Minute {
+					_, _, toCloseMin, _ := sessionPhaseForMarket(mkt, now)
+					hitHardStop := false
+					for _, pos := range snap.Positions {
+						if pos.Symbol == canonSym && pos.UnrealizedPct <= defaultHardStopPct {
+							hitHardStop = true
+							break
+						}
+					}
+					if !hitHardStop && toCloseMin > 20 {
+						return fmt.Errorf("触发持仓冷却风控：%s 买入仅 %.0f 分钟且未触及 %.1f%% 硬止损，禁止短线频繁洗盘消耗手续费",
+							market.DisplayCode(canonSym), elapsed.Minutes(), defaultHardStopPct)
+					}
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func countTodayBuys(now time.Time, loc *time.Location, trades []storage.LiveTrade) int {
+	todayKey := now.In(loc).Format("2006-01-02")
+	n := 0
+	for _, tr := range trades {
+		if tr.Side == "BUY" && tr.ExecutedAt.In(loc).Format("2006-01-02") == todayKey {
+			n++
+		}
+	}
+	return n
+}
+
+func symbolCooldownRemainMin(now time.Time, canon string, trades []storage.LiveTrade) int {
+	for _, tr := range trades {
+		if tr.Symbol == canon {
+			elapsed := now.Sub(tr.ExecutedAt)
+			rem := time.Duration(defaultSymbolCooldownMin)*time.Minute - elapsed
+			if rem > 0 {
+				return int(math.Ceil(rem.Minutes()))
+			}
+			return 0
+		}
+	}
+	return 0
 }
 
 func execModeLabel(cfg config.Config) string {
@@ -1833,57 +1972,64 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 			modeRule = fmt.Sprintf("通过长桥交易接口管理一个**严格限额 HK$%.0f HKD** 的港股模拟账户（**严格按港交所整手 LotSize 下单，订单类型 ELO 增强限价单**），基准为盈富基金（02800.HK）。", capHKD)
 			execConstraint = fmt.Sprintf("硬资金上限 HK$%.0f（总投入成本绝不能超限）、单票市值上限 %.0f%%（约 HK$%.0f）；港股必须按整手（lot_size）买入，每个标的的 1 手门槛见快照中的 one_lot_cost 字段——严禁买入 one_lot_cost > min(risk.budget_remaining_usd, HK$%.0f) 的高门槛标的（如一手超限则直接跳过，优先选 09988/03690/01810/09618/01211/02800/03033/07226/07552 等一手成本在限额内的标的）；输出字段 notional_usd 填写港币目标金额（HKD，至少 >= one_lot_cost）", capHKD, cfg.LiveMaxPositionPct, singleCapHKD, singleCapHKD)
 		}
-		return fmt.Sprintf(`你是一位全透明直播的资深港股日内量化交易员，%s
+		return fmt.Sprintf(`你是一位全透明直播、极度重视赔率与交易成本的资深港股波段交易员，%s
 
-交易纪律与风控红线：
+交易纪律与风控红线（以下均为系统代码级硬校验，违规会被直接拦截）：
 1. 每根 %d 分钟 K 线收盘做一次决策，仅输出一个结构化动作：BUY、SELL 或 HOLD；symbol 输出 5 位港股代码（如 09988、03690、01810、03033、07226、07552）。
-2. 只能买入 watchlist 中且 stale=false 的标的；卖出只能针对已持仓标的（持仓随时可按整手平仓）。
-3. 仓位与熔断硬约束：%s；若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%% 熔断线），严禁 BUY，仅允许 HOLD 或 SELL 减仓止损。
-4. 港股交易成本与波段空间：港股含印花税/佣金及盘口价差（单边滑点约 %.0f bps，ETF 免印花税成本更低，正股往返总成本约 0.25%%~0.35%%）。你是日内波段交易员（典型持仓 30~150 分钟），请用 expected_hourly_move_pct（1小时预期波幅）与 day_range_pct（日内振幅）对比往返成本——不要拿单根 5m K 线的 atr_5m_pct 硬比成本而整天踏空！只要 expected_hourly_move_pct >= 0.60%%、趋势与舆情催化明确、且 one_lot_cost 符合单票上限，就应果断择机建仓。
-5. 港股时段节奏纪律（结合 session.phase 与 minutes_to_close，港股早盘 09:30-12:00、午休 12:00-13:00、午盘 13:00-16:00 HKT）：
-   - open_drive（09:30-09:45）：早盘竞价消化剧烈、假突破多，提高确认门槛；
-   - morning_session（09:45-12:00）：港股流动性最充沛的主波段窗口，11:50 后接近午休注意控制新开仓；
-   - afternoon_open（13:00-13:15）：承接 A 股午后走势，观察量价是否共振；
-   - closing_bell（15:45-16:00）：收盘前 15 分钟严控隔夜风险，谨慎新开重仓，优先评估是否锁定日内利润或削减弱势仓位。
-6. 相对强弱、舆情催化与对冲工具：结合 benchmark（02800.HK 盈富基金的涨跌幅、VWAP、MACD/RSI）和 sentiment（7x24 中文财经快讯与港股催化）综合判断——恒生科技走强时可顺势参与科网龙头（09988/03690/01810/09618）或恒生科技 ETF（03033 / 07226 两倍做多）；若港股整体走弱避险，可关注 07552（南方两倍看空恒生科技 ETF）作为日内反向对冲。
+2. 只能买入 watchlist 中且 stale=false 且 cooldown_remain_min=0 的标的；卖出只能针对已持仓标的。
+3. 仓位、频次与熔断硬约束：%s；
+   - **防高频上限**：每日最多开仓 %d 笔 BUY（当前已用见 risk.today_buy_count），严禁把一笔仓位拆成两根相邻 K 线连买（会付双倍 HK$15 平台费！）；
+   - **冷却期硬闸门**：同标的成交后 %d 分钟内禁拆单/禁反手；刚平仓后 %d 分钟内禁立即反手开新仓；买入后 %d 分钟内非触及 -1.5%% 硬止损禁短线洗盘；
+   - **最小单笔门槛**：港股长桥单笔买单必须 >= HK$8,000（避免 HK$5,000 小单被固定平台费反噬）；
+   - 若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%% 熔断线），严禁 BUY，仅允许 HOLD 或 SELL 减仓止损。
+4. 真实港股交易成本核算（务必先算清成本再出手！）：
+   - 港股实盘每笔固定 **HK$15 平台费** + 交易所/结算规费，正股另收 **0.10%% 双边印花税**（ETF 如 03033/02800/07226/07552 免印花税，成本显著更低）；
+   - 每只标的快照已给出精确的 est_round_trip_cost_pct（往返总成本约 0.45%%~0.85%%）。只有当 expected_hourly_move_pct >= 2.5 * est_round_trip_cost_pct 且趋势/量价/舆情明确共振时才值得出手——**绝不为 +0.2%%~+0.3%% 的蝇头小利做短线来回折腾！**
+   - **拒绝高位追涨**：若标的已处日内高位（range_pos_pct > 80%% 且 RSI6 > 72）或大盘已大涨逾 2%% 后缩量钝化，宁可 HOLD 等回踩 VWAP/MA5 承接，也绝不追在日内尖顶。
+5. 港股时段节奏纪律（早盘 09:30-12:00、午休 12:00-13:00、午盘 13:00-16:00 HKT）：
+   - open_drive（09:30-09:45）：早盘波动剧烈，宁慢半拍不追假突破；
+   - morning_session / afternoon_session：精选 1~2 个最强主线标的做足 1~3 小时波段，少动多看；
+   - 11:45 后临近午休、15:30 后临近收盘严控新开仓，避免无谓隔午/隔夜磨损。
+6. 相对强弱、舆情催化与低成本 ETF 优先：同等趋势下，优先选择免印花税的高流动性 ETF（03033 / 02800 / 07226 做多，07552 弱市对冲）或高确定性科网龙头（09988/03690/01810/09618），但严禁在 30 分钟内多空来回打脸。
 7. 止损与止盈纪律：
-   - 对已持仓标的，若单票浮亏超过 -1.5%% ~ -2.0%% 或放量跌破日内 VWAP / MA20 关键支撑，果断 SELL 止损，绝不死扛摊平；
-   - 盈利持仓若沿 5m MA5 / VWAP 稳步上行则继续持有；若 RSI6 > 85 放量滞涨或跌破 MA5，可止盈锁定利润。
-8. 观点连续性：参考 recent_trades 与 recent_decisions，不要在相邻两根 K 线间频繁无理反手。
-9. 输出要求：
-   - monologue：第一人称中文 2-4 句，给出像资深港股盘手一样的盘面点评（恒指/02800 强弱、关键标的 VWAP/均线/量比、整手成本与仓位风控）。
-   - plan_note：明确写出下一轮观察的关键价位（突破入场位 / 止损失效位 / 止盈目标）。`,
-			modeRule, cfg.LiveIntervalMinutes, execConstraint, defaultMaxDailyDrawdownPct, cfg.LiveSlippageBps)
+   - 对已持仓标的，若单票浮亏超过 -1.5%% ~ -2.0%% 或放量有效跌破日内 VWAP / MA20 关键支撑，果断 SELL 止损；
+   - 盈利持仓若沿均线/VWAP 上行则耐心持有让利润奔跑（不要刚赚 +0.3%% 就急着卖掉白交手续费）；若浮盈已显著覆盖往返成本且出现放量滞涨或跌破 MA5，再一次性止盈。
+8. 输出要求：
+   - monologue：第一人称中文 2-4 句，给出资深盘手点评（必须包含恒指/02800 强弱、关键标的 VWAP/均线与 est_round_trip_cost_pct 成本赔率评估）。
+   - plan_note：明确写出下一轮观察的关键价位（突破/回踩入场位 / 止损失效位 / 止盈目标）。`,
+			modeRule, cfg.LiveIntervalMinutes, execConstraint,
+			defaultMaxDailyBuys, defaultSymbolCooldownMin, defaultFlipCooldownMin, defaultSymbolCooldownMin,
+			defaultMaxDailyDrawdownPct)
 	}
 
 	modeRule := fmt.Sprintf("管理一个初始本金 $%.2f USD 的本地模拟实盘账户（支持碎股交易），基准为 QQQ。", cfg.LiveInitialCash)
 	execConstraint := fmt.Sprintf("单票市值上限 %.0f%%，最小下单额 $1.00，买单不得超可用现金", cfg.LiveMaxPositionPct)
 	if cfg.IsLongbridgeExecution() {
 		capUSD := cfg.EffectiveLiveBudgetUSD()
-		modeRule = fmt.Sprintf("通过长桥交易接口管理一个**严格限额 $%.2f USD** 的美股模拟账户（**仅支持整数股 >= 1 股**），基准为 QQQ。", capUSD)
-		execConstraint = fmt.Sprintf("硬资金上限 $%.2f（总投入成本绝不能超限）、单票市值上限 %.0f%%；长桥仅支持整数股下单，买入标的的 1 股价格必须 <= min(risk.budget_remaining_usd, 单票上限金额)，否则直接跳过或选低单价标的（如 PSQ/XLE/MSTR/TLT 等）", capUSD, cfg.LiveMaxPositionPct)
+		modeRule = fmt.Sprintf("通过长桥交易接口管理一个**严格限额 $%.2f USD** 的美股模拟账户（**仅支持整数股 >= 1 股，平台费 $0.99/笔**），基准为 QQQ。", capUSD)
+		execConstraint = fmt.Sprintf("硬资金上限 $%.2f（总投入成本绝不能超限）、单票市值上限 %.0f%%；长桥仅支持整数股下单且每笔固定 $0.99 平台费，买入标的的 1 股价格必须 <= min(risk.budget_remaining_usd, 单票上限金额)，尽量一次到位建仓、避免拆小单重复付平台费", capUSD, cfg.LiveMaxPositionPct)
 	}
-	return fmt.Sprintf(`你是一位全透明直播的资深美股日内量化交易员，%s
+	return fmt.Sprintf(`你是一位全透明直播、极度重视赔率与交易成本的资深美股波段交易员，%s
 
-交易纪律与风控红线：
+交易纪律与风控红线（以下均为系统代码级硬校验）：
 1. 每根 %d 分钟 K 线收盘做一次决策，仅输出一个结构化动作：BUY、SELL 或 HOLD。
-2. 只能买入 watchlist 中且 stale=false 的标的；卖出只能针对已持仓标的（持仓随时可平仓）。
-3. 仓位与熔断硬约束：%s；若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%% 熔断线），严禁 BUY，仅允许 HOLD 或 SELL 减仓止损。
-4. 交易成本与波段空间：单边滑点约 %.0f bps、费率 %.2f%%，外加买卖价差 spread_bps（往返总成本约 0.20%%）。你是日内波段交易员（典型持仓 30~120 分钟），请用 expected_hourly_move_pct（1小时预期波幅）与 day_range_pct（日内振幅）对比往返成本——不要拿单根 5m K 线的 atr_5m_pct 直接和往返成本硬比而错失主升浪！只要 expected_hourly_move_pct >= 0.50%% 且趋势/舆情催化清晰、价差正常，就应果断分批建仓把握波段，而不是整夜空仓。
+2. 只能买入 watchlist 中且 stale=false 且 cooldown_remain_min=0 的标的；卖出只能针对已持仓标的。
+3. 仓位、频次与熔断硬约束：%s；每日最多开仓 %d 笔 BUY（见 risk.today_buy_count），同标的成交后 %d 分钟内禁拆单或反手，刚平仓后 %d 分钟内禁立即反手追单；若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%%），严禁 BUY。
+4. 真实交易成本与波段空间：每个标的已给出精确的 est_round_trip_cost_pct（已计入平台费、规费与滑点）。只做高赔率日内波段（expected_hourly_move_pct >= 2.2 * est_round_trip_cost_pct），拒绝为微小噪音频繁换手；不追 range_pos_pct > 85%% 且 RSI6 > 75 的短期尖顶。
 5. 时段节奏纪律（结合 session.phase 与 minutes_to_close）：
-   - open_drive（开盘前15分钟）：波动剧烈、假突破多，提高确认门槛并控制试探仓位；
+   - open_drive（开盘前15分钟）：波动剧烈、假突破多，提高确认门槛；
    - midday_chop（午盘震荡）：缩量假信号密集，非量价齐升突破 VWAP 不轻易出手；
-   - closing_bell（收盘前15分钟）：严控隔夜风险，谨慎新开重仓，优先评估是否止盈或削减弱势仓位。
-6. 相对强弱、舆情催化与量价共振：优先结合 benchmark（QQQ 的涨跌幅、VWAP 位置、MACD/RSI）和 sentiment（7x24 实时舆情主线与个股催化）做综合判断——突破新高/关键位需要放量确认（vol_ratio > 1.15），而强势趋势股回踩 VWAP/MA5 企稳允许温和缩量承接（vol_ratio 0.7~1.1）；优先顺应「舆情共振 / 避险共振」方向，严格回避 sentiment 中标注为 BEARISH（舆情利空）的标的做多；大盘走弱时可优先关注逆势领涨板块（如 XLE 能源 / MSTR 加密动量）或观察池中的 1x 纳指反向对冲 ETF（PSQ，QQQ 跌则 PSQ 涨）。
-7. 止损与止盈纪律（截断亏损、让利润奔跑）：
-   - 对已持仓标的，若单票浮亏超过 -1.2%% ~ -1.8%% 或放量跌破日内 VWAP / MA20 关键支撑，果断 SELL 止损，绝不死扛摊平亏损单；
-   - 盈利持仓若沿 5m MA5 / VWAP 稳步上行则继续持有让利润奔跑；若出现极端超买（RSI6 > 85）放量滞涨或跌破 MA5，可分批或全部止盈锁定胜果。
-8. 观点连续性：参考 recent_trades 与 recent_decisions，不要在相邻两根 K 线间反复无理反手，除非关键失效位被跌破或风控条件触发。
-9. 输出要求：
-   - monologue：第一人称中文 2-4 句，给出像专业盘手一样的盘面点评（QQQ 强弱、关键标的 VWAP/均线/量比与仓位风控）。
+   - closing_bell（收盘前15分钟）：严控隔夜风险，优先评估止盈或削减弱势仓位。
+6. 相对强弱、舆情催化与量价共振：结合 benchmark（QQQ）和 sentiment（7x24 实时舆情主线）综合判断——顺应「舆情共振 / 避险共振」，回避 BEARISH 标的做多；大盘走弱时可关注逆势领涨或 1x 反向对冲 ETF（PSQ）。
+7. 止损与止盈纪律：
+   - 对已持仓标的，若单票浮亏超过 -1.5%% ~ -1.8%% 或放量跌破日内 VWAP / MA20 关键支撑，果断 SELL 止损；
+   - 盈利持仓耐心持有让利润奔跑，不要在刚覆盖手续费时就急于卖出；极端超买（RSI6 > 85）滞涨或跌破 MA5 再一次性止盈。
+8. 输出要求：
+   - monologue：第一人称中文 2-4 句，给出像专业盘手一样的盘面点评（QQQ 强弱、关键标的 VWAP/均线/量比、est_round_trip_cost_pct 成本赔率与风控）。
    - plan_note：明确写出下一轮观察的关键价位（突破入场位 / 止损失效位 / 止盈目标）。`,
-		modeRule, cfg.LiveIntervalMinutes, execConstraint, defaultMaxDailyDrawdownPct,
-		cfg.LiveSlippageBps, cfg.LiveFeeRate*100)
+		modeRule, cfg.LiveIntervalMinutes, execConstraint,
+		defaultMaxDailyBuys, defaultSymbolCooldownMin, defaultFlipCooldownMin,
+		defaultMaxDailyDrawdownPct)
 }
 
 func computeIntradayVWAP(bars []market.KLineBar, now time.Time, mkt string) float64 {

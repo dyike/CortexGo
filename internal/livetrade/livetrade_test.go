@@ -882,12 +882,14 @@ func TestRoundHKTick(t *testing.T) {
 		roundUp bool
 		want    string
 	}{
-		{"2.691", true, "2.700"},    // 0.5-10 tier: 0.01 tick
-		{"2.699", false, "2.690"},   // 0.5-10 tier: 0.01 tick
-		{"18.23", true, "18.240"},   // 10-20 tier: 0.02 tick
-		{"18.23", false, "18.220"},  // 10-20 tier: 0.02 tick
-		{"81.53", true, "81.550"},   // 20-100 tier: 0.05 tick
-		{"81.53", false, "81.500"},  // 20-100 tier: 0.05 tick
+		{"2.691", true, "2.700"},    // 0.5-20 tier: 0.01 tick
+		{"2.699", false, "2.690"},   // 0.5-20 tier: 0.01 tick
+		{"18.234", true, "18.240"},  // 10-20 Phase 1 tier: 0.01 tick
+		{"18.234", false, "18.230"}, // 10-20 Phase 1 tier: 0.01 tick
+		{"25.11", true, "25.120"},   // 20-50 Phase 1 tier: 0.02 tick (fixes 01810.HK 602035!)
+		{"25.11", false, "25.100"},  // 20-50 Phase 1 tier: 0.02 tick
+		{"81.53", true, "81.550"},   // 50-100 tier: 0.05 tick
+		{"81.53", false, "81.500"},  // 50-100 tier: 0.05 tick
 		{"150.12", true, "150.200"}, // 100-200 tier: 0.10 tick
 		{"344.65", true, "344.800"}, // 200-500 tier: 0.20 tick
 		{"344.65", false, "344.600"},
@@ -992,5 +994,82 @@ func TestHKLongbridgeBoardLotAndBudgetCap(t *testing.T) {
 	trSell, err := eng.FlattenPosition("hk09988")
 	if err != nil || trSell.Shares != "100.000000" {
 		t.Fatalf("expected HK flatten of 100 shares, got tr=%+v err=%v", trSell, err)
+	}
+}
+
+func TestCleanJSONOutputTrailingTag(t *testing.T) {
+	raw := `{"action":"HOLD","symbol":"","reason":"测试{\"nested\":1}"}</answer><|end|>`
+	got := cleanJSONOutput(raw)
+	want := `{"action":"HOLD","symbol":"","reason":"测试{\"nested\":1}"}`
+	if got != want {
+		t.Fatalf("cleanJSONOutput mismatch:\n got=%s\nwant=%s", got, want)
+	}
+}
+
+func TestEstimateOrderFeeHKAndUS(t *testing.T) {
+	// HK stock (03690.HK) HK$10,000: HK$15 platform + HK$10 stamp (0.10%) + HK$2 min CCASS = HK$27
+	stockFee := EstimateOrderFee("hk03690", decimal.NewFromInt(10000), true, decimal.NewFromFloat(0.0005))
+	if stockFee.StringFixed(2) != "27.00" {
+		t.Fatalf("expected HK stock fee 27.00, got %s", stockFee.StringFixed(2))
+	}
+	// HK ETF (03033.HK) HK$10,000: stamp-duty exempt -> HK$15 platform + HK$2 min CCASS = HK$17
+	etfFee := EstimateOrderFee("hk03033", decimal.NewFromInt(10000), true, decimal.NewFromFloat(0.0005))
+	if etfFee.StringFixed(2) != "17.00" {
+		t.Fatalf("expected HK ETF fee 17.00, got %s", etfFee.StringFixed(2))
+	}
+	// US stock on Longbridge $100: $0.99 platform + $0.01 min regulatory = $1.00
+	usFee := EstimateOrderFee("usNVDA", decimal.NewFromInt(100), true, decimal.NewFromFloat(0.0005))
+	if usFee.StringFixed(2) != "1.00" {
+		t.Fatalf("expected US Longbridge fee 1.00, got %s", usFee.StringFixed(2))
+	}
+}
+
+func TestAntiOvertradingGuardrails(t *testing.T) {
+	e := &Engine{}
+	now := time.Date(2026, 12, 23, 14, 45, 0, 0, hongKong)
+
+	// 1. Same-symbol BUY within 30m -> blocked (anti-split)
+	snap := EngineSnapshot{
+		Trades: []storage.LiveTrade{
+			{Side: "BUY", Symbol: "hk07552", ExecutedAt: now.Add(-5 * time.Minute)},
+		},
+	}
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk07552", snap); err == nil || !strings.Contains(err.Error(), "冷却风控") {
+		t.Fatalf("expected same-symbol BUY cooldown rejection, got %v", err)
+	}
+
+	// 2. Non-stop-loss SELL within 30m of BUY -> blocked (anti-churn)
+	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: 0.15}}
+	if err := e.checkAntiOvertrading(now, "hk", "SELL", "hk07552", snap); err == nil || !strings.Contains(err.Error(), "持仓冷却风控") {
+		t.Fatalf("expected non-stop-loss SELL cooldown rejection, got %v", err)
+	}
+
+	// 3. Hard stop-loss SELL (<= -1.5%) MUST bypass cooldown!
+	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: -1.8}}
+	if err := e.checkAntiOvertrading(now, "hk", "SELL", "hk07552", snap); err != nil {
+		t.Fatalf("expected hard stop-loss SELL to bypass cooldown, got %v", err)
+	}
+
+	// 4. Global 15m flip cooldown after SELL -> blocks buying another stock 5m later
+	snapFlip := EngineSnapshot{
+		Trades: []storage.LiveTrade{
+			{Side: "SELL", Symbol: "hk07552", ExecutedAt: now.Add(-5 * time.Minute)},
+		},
+	}
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk03690", snapFlip); err == nil || !strings.Contains(err.Error(), "反手冷静期") {
+		t.Fatalf("expected flip cooldown rejection, got %v", err)
+	}
+
+	// 5. Daily 4-buy hard cap -> blocks 5th BUY of the day
+	snapMax := EngineSnapshot{
+		Trades: []storage.LiveTrade{
+			{Side: "BUY", Symbol: "hk03033", ExecutedAt: now.Add(-200 * time.Minute)},
+			{Side: "BUY", Symbol: "hk09988", ExecutedAt: now.Add(-160 * time.Minute)},
+			{Side: "BUY", Symbol: "hk01810", ExecutedAt: now.Add(-120 * time.Minute)},
+			{Side: "BUY", Symbol: "hk03690", ExecutedAt: now.Add(-80 * time.Minute)},
+		},
+	}
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk01211", snapMax); err == nil || !strings.Contains(err.Error(), "防高频风控") {
+		t.Fatalf("expected daily buy cap rejection, got %v", err)
 	}
 }

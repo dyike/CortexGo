@@ -232,8 +232,8 @@ func (b *LongbridgeBroker) SubmitMarketableLimit(ctx context.Context, req Broker
 		return BrokerOrderResult{}, fmt.Errorf("长桥提交委托失败: %w", err)
 	}
 
-	// Poll up to 6 seconds for marketable limit fill confirmation
-	deadline := time.Now().Add(6 * time.Second)
+	// Poll up to 8 seconds for marketable limit fill confirmation
+	deadline := time.Now().Add(8 * time.Second)
 	var lastStatus lbtrade.OrderStatus
 	var execQty int64
 	var execPrice decimal.Decimal
@@ -433,7 +433,14 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 	e.brokerInfo = brokerInfo
 	e.mu.Unlock()
 
-	bpsFactor := mcfg.SlippageBps.Div(decimal.NewFromInt(10000))
+	// Use at least 20 bps marketable limit buffer for Longbridge so delayed paper quotes
+	// do not repeatedly miss the live orderbook by 1 tick and auto-cancel.
+	effSlipBps := mcfg.SlippageBps
+	minBrokerBps := decimal.NewFromInt(20)
+	if effSlipBps.LessThan(minBrokerBps) {
+		effSlipBps = minBrokerBps
+	}
+	bpsFactor := effSlipBps.Div(decimal.NewFromInt(10000))
 	one := decimal.NewFromInt(1)
 	hundred := decimal.NewFromInt(100)
 
@@ -494,9 +501,17 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 				currSym, budgetCapUSD.StringFixed(2), currSym, deployedCost.StringFixed(2),
 				currSym, allowedCash.StringFixed(2), currSym, req.NotionalUSD.StringFixed(2))
 		}
+		if mcfg.MinNotionalUSD.IsPositive() && req.NotionalUSD.LessThan(mcfg.MinNotionalUSD) {
+			return storage.LiveTrade{}, fmt.Errorf("触发最小下单额风控：请求金额 %s%s 低于最小门槛 %s%s（防止固定平台费侵蚀收益）",
+				currSym, req.NotionalUSD.StringFixed(2), currSym, mcfg.MinNotionalUSD.StringFixed(0))
+		}
 
 		// Compute strict board-lot shares (US: lotSize=1; HK: exact multiple of HKEX LotSize)
-		maxNetNotional := allowedCash.Div(one.Add(mcfg.FeeRate))
+		estFeeInit := EstimateOrderFee(canon, req.NotionalUSD, true, mcfg.FeeRate)
+		maxNetNotional := allowedCash.Sub(estFeeInit)
+		if maxNetNotional.IsNegative() {
+			maxNetNotional = decimal.Zero
+		}
 		targetNotional := req.NotionalUSD
 		if targetNotional.GreaterThan(maxNetNotional) {
 			targetNotional = maxNetNotional
@@ -514,18 +529,22 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 		}
 		qty := uint64(lots * lotSize)
 
-		// Re-check exact integer order cost + fee against budget cap & single-position concentration
+		// Re-check exact integer order cost + realistic fee against budget cap & single-position concentration
 		estNotional := decimal.NewFromInt(int64(qty)).Mul(limitPrice)
-		estTotalCost := estNotional.Add(estNotional.Mul(mcfg.FeeRate))
+		estTotalCost := estNotional.Add(EstimateOrderFee(canon, estNotional, true, mcfg.FeeRate))
 		for lots > 1 && estTotalCost.GreaterThan(allowedCash) {
 			lots--
 			qty = uint64(lots * lotSize)
 			estNotional = decimal.NewFromInt(int64(qty)).Mul(limitPrice)
-			estTotalCost = estNotional.Add(estNotional.Mul(mcfg.FeeRate))
+			estTotalCost = estNotional.Add(EstimateOrderFee(canon, estNotional, true, mcfg.FeeRate))
 		}
 		if estTotalCost.GreaterThan(allowedCash) {
-			return storage.LiveTrade{}, fmt.Errorf("触发长桥交易上限风控：买入 %d 股 %s 需 %s%s 超过剩余限额 %s%s",
+			return storage.LiveTrade{}, fmt.Errorf("触发长桥交易上限风控：买入 %d 股 %s 需 %s%s（含预估费用）超过剩余限额 %s%s",
 				qty, market.DisplayCode(canon), currSym, estTotalCost.StringFixed(2), currSym, allowedCash.StringFixed(2))
+		}
+		if mcfg.MinNotionalUSD.IsPositive() && estNotional.LessThan(mcfg.MinNotionalUSD) {
+			return storage.LiveTrade{}, fmt.Errorf("触发最小下单额风控：整手实际成交额 %s%s 低于最小门槛 %s%s（避免小单被固定平台费侵蚀）",
+				currSym, estNotional.StringFixed(2), currSym, mcfg.MinNotionalUSD.StringFixed(0))
 		}
 
 		pos, exists, err := e.db.GetLivePosition(acc.ID, canon)
@@ -568,8 +587,8 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 		fillPrice := res.ExecutedPrice.Round(6)
 		actualNotional := filledShares.Mul(fillPrice).Round(6)
 		fee := res.FeeUSD
-		if fee.IsNegative() || (fee.IsZero() && mcfg.FeeRate.IsPositive()) {
-			fee = actualNotional.Mul(mcfg.FeeRate).Round(6)
+		if !fee.IsPositive() {
+			fee = EstimateOrderFee(canon, actualNotional, true, mcfg.FeeRate)
 		}
 		totalCost := actualNotional.Add(fee)
 		newShares := oldShares.Add(filledShares).Round(6)
@@ -694,8 +713,8 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 		fillPrice := res.ExecutedPrice.Round(6)
 		actualNotional := filledShares.Mul(fillPrice).Round(6)
 		fee := res.FeeUSD
-		if fee.IsNegative() || (fee.IsZero() && mcfg.FeeRate.IsPositive()) {
-			fee = actualNotional.Mul(mcfg.FeeRate).Round(6)
+		if !fee.IsPositive() {
+			fee = EstimateOrderFee(canon, actualNotional, true, mcfg.FeeRate)
 		}
 		proceeds := actualNotional.Sub(fee).Round(6)
 		realizedPnL := proceeds.Sub(oldAvgCost.Mul(filledShares)).Round(6)
@@ -738,8 +757,9 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 	return storage.LiveTrade{}, fmt.Errorf("未知交易方向: %s", side)
 }
 
-// roundHKTick rounds a price to the official HKEX Part A spread table tick size
-// (rounding up for marketable BUY limit orders, down for marketable SELL limit orders).
+// roundHKTick rounds a price to the current HKEX Part A spread table tick size
+// (including the Aug 2025 Phase 1 spread reduction: HK$10-20 = 0.01, HK$20-50 = 0.02),
+// rounding up for marketable BUY limit orders and down for marketable SELL limit orders.
 func roundHKTick(price decimal.Decimal, roundUp bool) decimal.Decimal {
 	if !price.IsPositive() {
 		return price
@@ -751,9 +771,9 @@ func roundHKTick(price decimal.Decimal, roundUp bool) decimal.Decimal {
 		tick = 0.001
 	case f < 0.50:
 		tick = 0.005
-	case f < 10.0:
-		tick = 0.01
 	case f < 20.0:
+		tick = 0.01
+	case f < 50.0:
 		tick = 0.02
 	case f < 100.0:
 		tick = 0.05
