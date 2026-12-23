@@ -92,6 +92,7 @@ func (b *LongbridgeBroker) ensureClient() (*lbtrade.TradeContext, error) {
 	}
 	lbCfg.ReadQueueSize = 512
 	lbCfg.WriteQueueSize = 128
+	lbCfg.SetLogger(quietLBLogger{})
 	tctx, err := lbtrade.NewFromCfg(lbCfg)
 	if err != nil {
 		return nil, fmt.Errorf("连接长桥交易接口失败: %w", err)

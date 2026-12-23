@@ -3,16 +3,45 @@ package livetrade
 import (
 	"context"
 	"fmt"
+	stdlog "log"
+	"strings"
 	"sync"
 	"time"
 
 	lbconfig "github.com/longbridge/openapi-go/config"
+	lblog "github.com/longbridge/openapi-go/log"
 	lbquote "github.com/longbridge/openapi-go/quote"
 	"github.com/shopspring/decimal"
 
 	"github.com/dyike/CortexGo/internal/config"
 	"github.com/dyike/CortexGo/internal/market"
 )
+
+func init() {
+	lblog.SetLogger(quietLBLogger{})
+}
+
+// quietLBLogger filters out Longbridge SDK's benign normal-close messages
+// ("[INFO] close client" / "[ERR] close conn, err: close by client") while keeping real errors.
+type quietLBLogger struct{}
+
+func (quietLBLogger) SetLevel(string)                  {}
+func (quietLBLogger) Debug(string)                     {}
+func (quietLBLogger) Debugf(string, ...any)            {}
+func (quietLBLogger) Info(string)                      {}
+func (quietLBLogger) Infof(string, ...any)             {}
+func (quietLBLogger) Warn(msg string)                  { stdlog.Printf("[Longbridge WARN] %s", msg) }
+func (quietLBLogger) Warnf(f string, args ...any)      { stdlog.Printf("[Longbridge WARN] "+f, args...) }
+func (quietLBLogger) Error(msg string)                 { logFilteredLBError(msg) }
+func (quietLBLogger) Errorf(f string, args ...any)     { logFilteredLBError(fmt.Sprintf(f, args...)) }
+
+func logFilteredLBError(msg string) {
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "close by client") || strings.Contains(low, "close client") {
+		return
+	}
+	stdlog.Printf("[Longbridge ERR] %s", msg)
+}
 
 type cachedBars struct {
 	bars      []market.KLineBar
@@ -532,7 +561,9 @@ func (f *LongbridgeFeed) Candlesticks(ctx context.Context, symbol string, period
 		if err != nil {
 			return nil, err
 		}
+		lbCfg.QuoteTransport = "http"
 		lbCfg.ReadQueueSize = 256
+		lbCfg.SetLogger(quietLBLogger{})
 		tmpCtx, err := lbquote.NewFromCfg(lbCfg)
 		if err != nil {
 			return nil, fmt.Errorf("临时拉取长桥 K 线失败: %w", err)
