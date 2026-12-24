@@ -1317,7 +1317,7 @@ func (e *Engine) SnapshotState() EngineSnapshot {
 	}
 
 	trades, _ := e.db.ListLiveTrades(acc.ID, 200)
-	decisions, _ := e.db.ListLiveDecisions(acc.ID, 120)
+	decisions, _ := e.db.ListLiveDecisions(acc.ID, 300)
 	eqPts, _ := e.db.ListLiveEquityPoints(acc.ID, 500)
 
 	benchSym, _ := market.NormalizeSymbol(acc.BenchmarkSymbol)

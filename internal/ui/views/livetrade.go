@@ -61,6 +61,8 @@ type LiveTradePage struct {
 
 	addSymInput       *kit.InputView
 	selectedAud       *livetrade.TradeAudit
+	historyDate       string // "" = all dates, or "YYYY-MM-DD"
+	historyOnlyTrades bool
 	archiveOpen       time.Time
 	confirmResetUntil time.Time
 	connecting        bool
@@ -249,6 +251,7 @@ func (p *LiveTradePage) switchMarket(target string) {
 	p.engine.RefreshMode()
 	p.snap = p.engine.SnapshotState()
 	p.selectedAud = nil
+	p.historyDate = ""
 	p.chartErr = ""
 	p.chartView.SetBars(nil)
 	p.discoverGen++
@@ -1415,17 +1418,73 @@ func (p *LiveTradePage) renderAIPanel(cx *el.Context, panelW float32) el.Element
 
 	var body el.Element
 	if p.aiTab == "history" {
-		tl := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
-		if len(p.snap.Decisions) == 0 {
-			tl.Child(el.Div().Py(28).Items(el.Center).Child(
-				el.Text("暂无历史决策记录").TextSize(12).TextColor(theme.Muted),
-			))
-		} else {
-			for _, dec := range p.snap.Decisions {
-				tl.Child(renderDecisionCard(dec))
+		// Collect unique trading dates (newest first) for quick historical monologue review
+		var dates []string
+		seenDate := make(map[string]bool)
+		for _, dec := range p.snap.Decisions {
+			d := decisionDateKey(dec)
+			if d != "" && !seenDate[d] {
+				seenDate[d] = true
+				dates = append(dates, d)
 			}
 		}
-		body = tl
+		if p.historyDate != "" && !seenDate[p.historyDate] {
+			p.historyDate = ""
+		}
+
+		filterRow := el.Div().Row().Wrap().Items(el.Center).Gap(4)
+		mkFilterPill := func(label string, active bool, onClick func()) el.Element {
+			bg := theme.Subtle
+			fg := theme.Muted
+			if active {
+				bg = theme.Primary
+				fg = theme.RGB(0xFFFFFF)
+			}
+			pill := el.Div().Px(7).Py(2).Rounded(theme.RadiusSm).Bg(bg).Focusable(false).NoShrink().
+				OnClick(onClick).Child(el.Text(label).TextSize(10).Bold().MaxLines(1).NoShrink().TextColor(fg))
+			if !active {
+				pill.Hover(func(st *el.Style) { st.Bg(theme.Highlight) })
+			}
+			return pill
+		}
+		filterRow.Child(mkFilterPill(fmt.Sprintf("全部(%d)", len(p.snap.Decisions)), p.historyDate == "", func() {
+			p.historyDate = ""
+		}))
+		for i, d := range dates {
+			if i >= 6 {
+				break
+			}
+			day := d
+			short := day
+			if len(day) == 10 {
+				short = day[5:]
+			}
+			filterRow.Child(mkFilterPill(short, p.historyDate == day, func() {
+				p.historyDate = day
+			}))
+		}
+		filterRow.Child(mkFilterPill("仅买卖", p.historyOnlyTrades, func() {
+			p.historyOnlyTrades = !p.historyOnlyTrades
+		}))
+
+		tl := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(8).Items(el.Stretch)
+		shown := 0
+		for _, dec := range p.snap.Decisions {
+			if p.historyDate != "" && decisionDateKey(dec) != p.historyDate {
+				continue
+			}
+			if p.historyOnlyTrades && dec.Action == "HOLD" {
+				continue
+			}
+			tl.Child(renderDecisionCard(dec))
+			shown++
+		}
+		if shown == 0 {
+			tl.Child(el.Div().Py(28).Items(el.Center).Child(
+				el.Text("该筛选条件下暂无历史决策与独白记录").TextSize(12).TextColor(theme.Muted),
+			))
+		}
+		body = el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).Gap(8).Items(el.Stretch).Child(filterRow, tl)
 	} else {
 		// Recessed monologue well (theme.Subtle gives crisp gray-white contrast on Surface)
 		conf := int(p.snap.LatestConfidence * 100)
@@ -1529,6 +1588,14 @@ func (p *LiveTradePage) renderAuditDrawer(aud *livetrade.TradeAudit) el.Element 
 	if strings.TrimSpace(aud.Decision.Reason) != "" {
 		drawer.Child(el.Text("理由："+aud.Decision.Reason).TextSize(11).TextColor(theme.Text))
 	}
+	if strings.TrimSpace(aud.Decision.Monologue) != "" {
+		drawer.Child(
+			el.Div().P(8).Rounded(theme.RadiusSm).Bg(theme.Bg).Border(1, theme.Border).Gap(3).Items(el.Stretch).Child(
+				el.Text("当时交易员独白").TextSize(10).Bold().TextColor(theme.PrimaryText),
+				el.Text(aud.Decision.Monologue).TextSize(11).TextColor(theme.Text),
+			),
+		)
+	}
 	if snapPreview := truncateRunes(aud.Decision.SnapshotJSON, 120); snapPreview != "" {
 		drawer.Child(el.Text("快照已存证（" + fmt.Sprintf("%d 字节", len(aud.Decision.SnapshotJSON)) + "）").TextSize(10).Mono().TextColor(theme.Muted))
 	}
@@ -1562,19 +1629,37 @@ func renderDecisionCard(dec storage.LiveDecision) el.Element {
 			title += " " + name
 		}
 	}
-	card := el.Div().P(10).Rounded(theme.RadiusMd).Bg(theme.Subtle).Gap(4).Items(el.Stretch).Child(
-		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Child(
-			el.Text(title+" · "+statusLabel).TextSize(12).Bold().TextColor(badgeCol),
-			el.Text(dec.BarTime).TextSize(10).Mono().TextColor(theme.Muted),
+	card := el.Div().P(10).Rounded(theme.RadiusMd).Bg(theme.Subtle).Gap(5).Items(el.Stretch).Child(
+		el.Div().Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
+			el.Text(title+" · "+statusLabel).TextSize(12).Bold().MaxLines(1).TextColor(badgeCol),
+			el.Text(dec.BarTime).TextSize(10).Mono().MaxLines(1).NoShrink().TextColor(theme.Muted),
 		),
 	)
-	if dec.Reason != "" {
-		card.Child(el.Text(dec.Reason).TextSize(11).TextColor(theme.Text))
+	if strings.TrimSpace(dec.Monologue) != "" {
+		card.Child(
+			el.Div().P(8).Rounded(theme.RadiusSm).Bg(theme.Surface).Border(1, theme.Border).Gap(3).Items(el.Stretch).Child(
+				el.Text("交易员独白").TextSize(10).Bold().TextColor(theme.PrimaryText),
+				el.Text(dec.Monologue).TextSize(11).TextColor(theme.Text),
+			),
+		)
+	}
+	if dec.Reason != "" && strings.TrimSpace(dec.Reason) != strings.TrimSpace(dec.Monologue) {
+		card.Child(el.Text("结论：" + dec.Reason).TextSize(11).TextColor(theme.Muted))
 	}
 	if dec.RejectReason != "" {
-		card.Child(el.Text("原因：" + dec.RejectReason).TextSize(10).TextColor(theme.Warning))
+		card.Child(el.Text("拦截：" + dec.RejectReason).TextSize(10).TextColor(theme.Warning))
 	}
 	return card
+}
+
+func decisionDateKey(dec storage.LiveDecision) string {
+	if len(dec.BarTime) >= 10 {
+		return dec.BarTime[:10]
+	}
+	if !dec.CreatedAt.IsZero() {
+		return dec.CreatedAt.Local().Format("2006-01-02")
+	}
+	return ""
 }
 
 func signedMoney(currSym, s string) string {
