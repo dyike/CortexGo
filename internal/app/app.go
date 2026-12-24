@@ -16,6 +16,7 @@ import (
 	"github.com/dyike/CortexGo/internal/livetrade"
 	"github.com/dyike/CortexGo/internal/market"
 	"github.com/dyike/CortexGo/internal/monitor"
+	"github.com/dyike/CortexGo/internal/notify"
 	"github.com/dyike/CortexGo/internal/storage"
 	"github.com/dyike/CortexGo/internal/ui"
 	"github.com/dyike/CortexGo/internal/ui/views"
@@ -147,6 +148,32 @@ func New(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service) *App
 		})
 	})
 	a.monitorEng.Start()
+
+	// Automatically archive daily (and Friday weekly / month-end monthly) trade reviews
+	// whenever an active live trading session finishes inside the desktop client.
+	a.liveEng.OnSessionClose(func(_ string, closedAt time.Time) {
+		kinds := []string{"daily"}
+		if closedAt.Weekday() == time.Friday {
+			kinds = append(kinds, "weekly")
+		}
+		if monitor.IsLastWeekdayOfMonth(closedAt) {
+			kinds = append(kinds, "monthly")
+		}
+		go func(ts time.Time, list []string) {
+			for _, k := range list {
+				rCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				rep, err := a.monitorEng.GenerateTradeReview(rCtx, k, ts, nil)
+				cancel()
+				if err != nil {
+					continue
+				}
+				notify.SendAll(context.Background(), a.cfgMgr.Get(), rep.Title, rep.Content)
+				core.Update(func() {
+					toast(kit.ToneSuccess, "已自动归档交易复盘", rep.Title)
+				})
+			}
+		}(closedAt, kinds)
+	})
 
 	a.palette = a.buildCommandPalette()
 	a.statusBar = kit.StatusBar()

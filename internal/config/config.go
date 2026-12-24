@@ -65,6 +65,7 @@ type Config struct {
 	LongbridgeAccessToken string   `json:"longbridge_access_token"`
 	LiveMarket            string   `json:"live_market"`            // "auto" | "us" | "hk"
 	LiveExecutionMode     string   `json:"live_execution_mode"`    // "local" | "longbridge"
+	LiveAutoEnabled       bool     `json:"live_auto_enabled"`      // Persist armed auto-trading across sessions & client restarts
 	LiveMaxBudgetUSD      float64  `json:"live_max_budget_usd"`    // Hard capital cap when routing US to Longbridge
 	LiveHKMaxBudgetHKD    float64  `json:"live_hk_max_budget_hkd"` // Hard capital cap when routing HK to Longbridge
 	LiveInitialCash       float64  `json:"live_initial_cash"`

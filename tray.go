@@ -137,6 +137,9 @@ func (tc *trayController) currentStatus() (summary string, autoOn, priv, marketC
 		if snap.SessionPhase == "lunch_break" {
 			return fmt.Sprintf("%s午休 · 13:00 自动恢复", mkt), autoOn, priv, true
 		}
+		if autoOn {
+			return fmt.Sprintf("%s休市 · 已预约 %s 自动开盘", mkt, snap.SessionOpen.Local().Format("01-02 15:04")), autoOn, priv, true
+		}
 		return fmt.Sprintf("%s休市 · 下次开盘 %s", mkt, snap.SessionOpen.Local().Format("01-02 15:04")), autoOn, priv, true
 	}
 	state := "盘中待命"
@@ -160,11 +163,13 @@ func (tc *trayController) tooltipText() string {
 
 func (tc *trayController) buildMenu() []tray.MenuItem {
 	summary, autoOn, priv, marketClosed := tc.currentStatus()
-	autoTitle := "启动 AI 自动交易"
-	if autoOn {
+	autoTitle := "开启 AI 自动交易"
+	if autoOn && marketClosed {
+		autoTitle = "AI 自动交易（已预约开盘）"
+	} else if autoOn {
 		autoTitle = "AI 自动交易运行中"
 	} else if marketClosed {
-		autoTitle = "AI 自动交易（休市中）"
+		autoTitle = "预约开盘自动交易"
 	}
 
 	return []tray.MenuItem{
@@ -194,15 +199,15 @@ func (tc *trayController) buildMenu() []tray.MenuItem {
 			}},
 		}},
 		{Separator: true},
-		{ID: "live.auto", Title: autoTitle, Checked: autoOn, Disabled: marketClosed && !autoOn, OnSelect: func() {
+		{ID: "live.auto", Title: autoTitle, Checked: autoOn, OnSelect: func() {
 			eng := tc.application.LiveEngine()
 			if eng == nil {
 				return
 			}
 			if eng.SnapshotState().AutoRunning {
-				eng.StopAuto()
+				eng.DisarmAuto()
 			} else {
-				_ = eng.StartAuto()
+				_ = eng.ArmAuto()
 			}
 			tc.refresh(true)
 		}},

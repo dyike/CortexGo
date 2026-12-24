@@ -145,6 +145,9 @@ type Engine struct {
 	posPeakPct       map[string]float64
 	dailyTrendCache  map[string]dailyTrendCacheEntry
 	listeners        []func()
+	sessionCloseCBs  []func(closedMarket string, at time.Time)
+	lastSessionMkt   string
+	wasSessionOpen   bool
 
 	loopMu        sync.Mutex
 	feedStartMu   sync.Mutex
@@ -177,6 +180,11 @@ func NewEngine(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.watchCancel = cancel
+	if cfgMgr.Get().LiveAutoEnabled {
+		go func() {
+			e.ArmAuto()
+		}()
+	}
 	go e.watchSessions(ctx)
 	return e
 }
@@ -438,25 +446,65 @@ func (e *Engine) waitUntil(ctx context.Context, target time.Time) bool {
 	}
 }
 
+// OnSessionClose registers a callback invoked once when an active trading session closes or rotates.
+func (e *Engine) OnSessionClose(fn func(closedMarket string, at time.Time)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sessionCloseCBs = append(e.sessionCloseCBs, fn)
+}
+
+func (e *Engine) notifySessionClose(closedMkt string, at time.Time) {
+	e.mu.RLock()
+	cbs := append([]func(string, time.Time){}, e.sessionCloseCBs...)
+	e.mu.RUnlock()
+	for _, fn := range cbs {
+		fn(closedMkt, at)
+	}
+}
+
 func (e *Engine) syncSession() {
 	e.loopMu.Lock()
 	now := e.now()
 	mkt := e.activeMarket(now)
 	open, _ := sessionAtForMarket(mkt, now)
-	resume := e.feedWanted && !now.Before(open) && !e.closed
-	if now.Before(open) && e.feedCancel != nil {
+	isClosedNow := now.Before(open)
+	resumeFeed := e.feedWanted && !isClosedNow && !e.closed
+	e.mu.RLock()
+	wantAuto := (e.autoRunning || e.cfgMgr.Get().LiveAutoEnabled) && !e.closed
+	prevOpen := e.wasSessionOpen
+	prevMkt := e.lastSessionMkt
+	e.mu.RUnlock()
+
+	sessionEnded := prevOpen && (isClosedNow || (prevMkt != "" && prevMkt != mkt))
+	if isClosedNow && e.feedCancel != nil {
 		e.feedCancel()
 		e.feedCancel = nil
 		e.feed.Stop()
 	}
+	if isClosedNow && e.loopCancel != nil {
+		e.loopCancel()
+		e.loopCancel = nil
+	}
 	e.loopMu.Unlock()
+
 	// Reload active ledger in case auto mode rotated between HK and US.
 	acc := e.loadActiveAccount()
 	e.mu.Lock()
 	e.account = acc
+	e.wasSessionOpen = !isClosedNow
+	e.lastSessionMkt = mkt
+	if isClosedNow {
+		e.nextRunAt = time.Time{}
+	}
 	e.mu.Unlock()
 	e.notify()
-	if resume {
+
+	if sessionEnded && prevMkt != "" {
+		e.notifySessionClose(prevMkt, now)
+	}
+	if !isClosedNow && wantAuto {
+		_ = e.StartAuto()
+	} else if resumeFeed {
 		_ = e.StartFeed()
 	}
 }
@@ -523,7 +571,38 @@ func (e *Engine) StartFeed() error {
 	return err
 }
 
-// StartAuto begins the automatic 5-minute bar-close AI decision loop (and starts the feed if needed).
+// ArmAuto enables persistent automatic trading in the desktop client:
+// if a session is open now, it connects Longbridge and starts the decision loop immediately;
+// if closed, it arms auto-start so watchSessions launches automatically at next open.
+func (e *Engine) ArmAuto() error {
+	_ = e.cfgMgr.Update(func(c *config.Config) {
+		c.LiveAutoEnabled = true
+	})
+	now := e.now()
+	mkt := e.activeMarket(now)
+	open, _ := sessionAtForMarket(mkt, now)
+	if now.Before(open) {
+		e.mu.Lock()
+		e.autoRunning = true
+		e.nextRunAt = open
+		e.wasSessionOpen = false
+		e.lastSessionMkt = mkt
+		e.mu.Unlock()
+		e.notify()
+		return nil
+	}
+	return e.StartAuto()
+}
+
+// DisarmAuto disables persistent automatic trading and stops any running decision loop.
+func (e *Engine) DisarmAuto() {
+	_ = e.cfgMgr.Update(func(c *config.Config) {
+		c.LiveAutoEnabled = false
+	})
+	e.StopAuto()
+}
+
+// StartAuto begins the automatic bar-close AI decision loop (and starts the feed if needed).
 func (e *Engine) StartAuto() error {
 	now := e.now()
 	cfg := e.cfgMgr.Get()
@@ -546,6 +625,8 @@ func (e *Engine) StartAuto() error {
 
 	e.mu.Lock()
 	e.autoRunning = true
+	e.wasSessionOpen = true
+	e.lastSessionMkt = mkt
 	e.nextRunAt = nextDecisionTimeForMarket(mkt, e.now(), cfg.LiveIntervalMinutes)
 	e.mu.Unlock()
 	e.notify()

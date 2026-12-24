@@ -384,15 +384,19 @@ func (p *LiveTradePage) connectFeed() {
 
 func (p *LiveTradePage) toggleAuto() {
 	if p.snap.AutoRunning {
-		p.engine.StopAuto()
-		emitToast(p.toast, kit.ToneInfo, "已暂停 5m 自动决策", "实时行情保持连接，可随时手动触发决策")
+		p.engine.DisarmAuto()
+		emitToast(p.toast, kit.ToneInfo, "已暂停自动交易", "已关闭自动决策，可随时手动触发或重新开启")
 		return
 	}
-	if err := p.engine.StartAuto(); err != nil {
+	if err := p.engine.ArmAuto(); err != nil {
 		emitToast(p.toast, kit.ToneDanger, "启动失败", err.Error())
 		return
 	}
-	emitToast(p.toast, kit.ToneSuccess, "AI 直播自动交易已启动", "每根 5m K 线收盘后自动调用 OpenAI 决策并撮合")
+	if p.snap.MarketClosed {
+		emitToast(p.toast, kit.ToneSuccess, "已预约开盘自动交易", fmt.Sprintf("下次开盘 %s 自动连接长桥并启动决策", p.snap.SessionOpen.Local().Format("01-02 15:04")))
+		return
+	}
+	emitToast(p.toast, kit.ToneSuccess, "AI 直播自动交易已启动", fmt.Sprintf("每 %d 分钟自动评估盘面并按风控执行", max(p.cfgMgr.Get().LiveIntervalMinutes, 1)))
 }
 
 func (p *LiveTradePage) runDecisionNow() {
@@ -729,7 +733,9 @@ func (p *LiveTradePage) renderTopBar(cx *el.Context) el.Element {
 			bar.Child(kit.Button("配置 AI", func() { p.openSettings("ai") }).Variant(kit.ButtonGhost).Size(28).Render(cx))
 		}
 		if p.snap.AutoRunning {
-			bar.Child(kit.Button("取消开盘自动恢复", p.engine.StopAuto).Variant(kit.ButtonSecondary).Size(28).Render(cx))
+			bar.Child(kit.Button("取消开盘自动", p.toggleAuto).Variant(kit.ButtonSecondary).Size(28).Render(cx))
+		} else {
+			bar.Child(kit.Button("预约开盘自动", p.toggleAuto).Variant(kit.ButtonPrimary).Size(28).Render(cx))
 		}
 		return bar.Child(kit.Button("打烊详情", func() { p.archiveOpen = time.Time{} }).Variant(kit.ButtonSecondary).Size(28).Render(cx))
 	}
@@ -778,7 +784,7 @@ func (p *LiveTradePage) renderTopBar(cx *el.Context) el.Element {
 		))
 	}
 
-	autoLabel := "启动 5m 自动"
+	autoLabel := fmt.Sprintf("启动 %dm 自动", max(cfg.LiveIntervalMinutes, 1))
 	autoVariant := kit.ButtonPrimary
 	if p.snap.AutoRunning {
 		autoLabel = "暂停自动"
