@@ -198,7 +198,9 @@ func (d *DB) seedExtendedDefaults() error {
 	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM cron_tasks`).Scan(&cronCount); err == nil && cronCount == 0 {
 		crons := []CronTask{
 			{Name: "盘前必读自动生成", Kind: "morning_strategy", Schedule: "08:45", PushBot: true, Enabled: false},
-			{Name: "盘后每日复盘报告", Kind: "daily_review", Schedule: "15:30", PushBot: true, Enabled: false},
+			{Name: "盘后每日交易复盘", Kind: "daily_review", Schedule: "16:10", PushBot: true, Enabled: true},
+			{Name: "每周五交易归纳复盘", Kind: "weekly_review", Schedule: "16:15", PushBot: true, Enabled: true},
+			{Name: "月末交易深度复盘", Kind: "monthly_review", Schedule: "16:20", PushBot: true, Enabled: true},
 			{Name: "AI 推荐自动回测", Kind: "recommend_backtest", Schedule: "18:30", PushBot: false, Enabled: false},
 		}
 		for _, c := range crons {

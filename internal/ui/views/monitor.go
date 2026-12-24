@@ -45,8 +45,9 @@ type MonitorPage struct {
 	scanning bool
 
 	// Review controls
-	reports     []storage.ReviewReport
-	activeRepID int64
+	reports         []storage.ReviewReport
+	reviewFilter    string // "" | "daily" | "weekly" | "monthly" | "morning"
+	activeRepID     int64
 	reviewDoc       *markdown.Doc
 	liveReview      string
 	reviewScrollVer int
@@ -566,46 +567,87 @@ func (p *MonitorPage) renderAlerts(cx *el.Context) el.Element {
 }
 
 func (p *MonitorPage) renderReviewList(cx *el.Context) el.Element {
-	actions := el.Div().Row().Gap(6).Child(
-		el.Div().Grow().Child(kit.Button("盘前必读", func() { p.generateReview("morning") }).Size(30).Render(cx)),
-		el.Div().Grow().Child(kit.Button("每日复盘", func() { p.generateReview("daily") }).Variant(kit.ButtonSecondary).Size(30).Render(cx)),
+	actions := el.Div().Gap(6).Items(el.Stretch).Child(
+		el.Div().Row().Gap(6).Child(
+			el.Div().Grow().Child(kit.Button("每日复盘", func() { p.generateReview("daily") }).Loading(p.generating).Size(28).Render(cx)),
+			el.Div().Grow().Child(kit.Button("盘前必读", func() { p.generateReview("morning") }).Variant(kit.ButtonSecondary).Size(28).Render(cx)),
+		),
+		el.Div().Row().Gap(6).Child(
+			el.Div().Grow().Child(kit.Button("每周复盘", func() { p.generateReview("weekly") }).Variant(kit.ButtonSecondary).Size(28).Render(cx)),
+			el.Div().Grow().Child(kit.Button("每月复盘", func() { p.generateReview("monthly") }).Variant(kit.ButtonSecondary).Size(28).Render(cx)),
+		),
 	)
 
-	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
-	if len(p.reports) == 0 {
-		list.Child(el.Text("暂无复盘归档，点击上方按钮由 AI 一键生成。").TextSize(12).TextColor(theme.Muted).P(8))
-	} else {
-		for _, r := range p.reports {
-			rep := r
-			bg := theme.Surface
-			if rep.ID == p.activeRepID {
-				bg = theme.Highlight
-			}
-			badge := "复盘"
-			if rep.Kind == "morning" {
-				badge = "盘前"
-			}
-			list.Child(el.Div().Px(10).Py(8).Gap(3).Rounded(theme.RadiusMd).Bg(bg).OnClick(func() {
-				p.selectReport(rep)
-			}).Child(
-				el.Div().MinW(el.Dp(0)).Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
-					el.Text(rep.Title).TextSize(12).Bold().MaxLines(1).Grow().MinW(el.Dp(0)),
-					kit.Button("", func() {
-						_ = p.db.DeleteReviewReport(rep.ID)
-						p.reloadReviews()
-					}).Icon(kit.IconTrash).Variant(kit.ButtonGhost).Size(20).Render(cx),
-				),
-				el.Div().Row().Items(el.Center).Gap(6).Child(
-					el.Text(badge).TextSize(10).TextColor(theme.PrimaryText),
-					el.Text(rep.ReportDate).TextSize(10).Mono().TextColor(theme.Muted),
-				),
-			))
+	filterStrip := el.Div().Row().Wrap().Items(el.Center).Gap(4)
+	for _, f := range []struct{ id, label string }{
+		{"", "全部"},
+		{"daily", "日"},
+		{"weekly", "周"},
+		{"monthly", "月"},
+		{"morning", "盘前"},
+	} {
+		fid := f.id
+		active := p.reviewFilter == fid
+		bg := theme.Subtle
+		fg := theme.Muted
+		if active {
+			bg = theme.Primary
+			fg = theme.RGB(0xFFFFFF)
 		}
+		pill := el.Div().Px(7).Py(2).Rounded(theme.RadiusSm).Bg(bg).Focusable(false).NoShrink().
+			OnClick(func() { p.reviewFilter = fid }).
+			Child(el.Text(f.label).TextSize(10).Bold().MaxLines(1).NoShrink().TextColor(fg))
+		if !active {
+			pill.Hover(func(st *el.Style) { st.Bg(theme.Highlight) })
+		}
+		filterStrip.Child(pill)
 	}
 
-	return el.Div().W(el.Dp(224)).P(12).Gap(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
-		el.Text("复盘归档").TextSize(13).Bold().TextColor(theme.Muted),
+	list := el.Div().Grow().MinW(el.Dp(0)).MinH(el.Dp(0)).ScrollY().Pr(10).Gap(4).Items(el.Stretch)
+	shown := 0
+	for _, r := range p.reports {
+		rep := r
+		if p.reviewFilter != "" && rep.Kind != p.reviewFilter {
+			continue
+		}
+		shown++
+		bg := theme.Surface
+		if rep.ID == p.activeRepID {
+			bg = theme.Highlight
+		}
+		badge := "日复盘"
+		switch rep.Kind {
+		case "morning":
+			badge = "盘前"
+		case "weekly":
+			badge = "周复盘"
+		case "monthly":
+			badge = "月复盘"
+		}
+		list.Child(el.Div().Px(10).Py(8).Gap(3).Rounded(theme.RadiusMd).Bg(bg).Focusable(false).OnClick(func() {
+			p.selectReport(rep)
+		}).Child(
+			el.Div().MinW(el.Dp(0)).Row().Items(el.Center).Justify(el.SpaceBetween).Gap(6).Child(
+				el.Text(rep.Title).TextSize(12).Bold().MaxLines(1).Grow().MinW(el.Dp(0)),
+				kit.Button("", func() {
+					_ = p.db.DeleteReviewReport(rep.ID)
+					p.reloadReviews()
+				}).Icon(kit.IconTrash).Variant(kit.ButtonGhost).Size(20).Render(cx),
+			),
+			el.Div().Row().Items(el.Center).Gap(6).Child(
+				el.Text(badge).TextSize(10).TextColor(theme.PrimaryText),
+				el.Text(rep.ReportDate).TextSize(10).Mono().TextColor(theme.Muted),
+			),
+		))
+	}
+	if shown == 0 {
+		list.Child(el.Text("暂无复盘归档，点击上方按钮由 AI 一键生成每日 / 每周 / 每月交易复盘。").TextSize(12).TextColor(theme.Muted).P(8))
+	}
+
+	return el.Div().W(el.Dp(240)).P(12).Gap(10).Rounded(theme.RadiusLg).Bg(theme.Surface).Border(1, theme.Border).Items(el.Stretch).Child(
+		el.Text("交易复盘归档").TextSize(13).Bold().TextColor(theme.Muted),
 		actions,
+		filterStrip,
 		list,
 	)
 }

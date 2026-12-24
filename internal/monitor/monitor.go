@@ -298,9 +298,13 @@ func (e *Engine) ScanNow(ctx context.Context) ([]storage.SignalLog, error) {
 	return fired, nil
 }
 
-// GenerateReview invokes DeepSeek + openmodu/modu Agent with market tools to produce
-// a Morning Strategy ("morning") or Daily Review ("daily") report and archives it in SQLite.
+// GenerateReview invokes DeepSeek to produce Morning Strategy ("morning") or
+// real-ledger Daily ("daily"), Weekly ("weekly"), or Monthly ("monthly") trading recaps
+// and archives them in SQLite.
 func (e *Engine) GenerateReview(ctx context.Context, kind string, onDelta func(string)) (storage.ReviewReport, error) {
+	if kind == "daily" || kind == "weekly" || kind == "monthly" {
+		return e.GenerateTradeReview(ctx, kind, time.Now(), onDelta)
+	}
 	cfg := e.cfgMgr.Get()
 	modelID := cfg.FastModel
 	if cfg.DeepModel != "" {
@@ -312,15 +316,9 @@ func (e *Engine) GenerateReview(ctx context.Context, kind string, onDelta func(s
 	}
 
 	today := time.Now().Format("2006-01-02")
-	var title, prompt string
-	if kind == "morning" {
-		title = fmt.Sprintf("%s 盘前必读与交易策略", today)
-		prompt = "请先调用工具获取大盘指数、最新财联社财经快讯、板块资金流向与用户自选股列表，然后输出今日《盘前必读与交易策略》Markdown 报告，包含：1) 隔夜外盘与重要快讯催化；2) 昨日领涨主线与资金动向；3) 自选股今日重点观察点位与应对预案；4) 仓位与风控提示。"
-	} else {
-		kind = "daily"
-		title = fmt.Sprintf("%s 每日复盘报告", today)
-		prompt = "请先调用工具获取今日大盘指数、行业与概念板块资金流向、财联社快讯以及用户自选股表现，然后输出今日《每日复盘报告》Markdown，包含：1) 指数与市场情绪总览；2) 主力资金净流入/流出主线解析；3) 自选股强弱复盘；4) 明日应对策略与风险提示。"
-	}
+	kind = "morning"
+	title := fmt.Sprintf("%s 盘前必读与交易策略", today)
+	prompt := "请先调用工具获取大盘指数、最新财联社财经快讯、板块资金流向与用户自选股列表，然后输出今日《盘前必读与交易策略》Markdown 报告，包含：1) 隔夜外盘与重要快讯催化；2) 昨日领涨主线与资金动向；3) 自选股今日重点观察点位与应对预案；4) 仓位与风控提示。"
 
 	ag := agent.NewAgent(types.Config{
 		InitialState: &types.State{

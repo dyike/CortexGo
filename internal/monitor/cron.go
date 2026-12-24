@@ -27,11 +27,29 @@ func (e *Engine) RunCronTick(ctx context.Context, now time.Time) {
 		if !t.Enabled || t.Schedule != curHM {
 			continue
 		}
+		if t.Kind == "weekly_review" && wd != time.Friday {
+			continue
+		}
+		if t.Kind == "monthly_review" && !IsLastWeekdayOfMonth(now) {
+			continue
+		}
 		if t.LastRunAt != nil && t.LastRunAt.Format("2006-01-02") == today {
 			continue
 		}
 		e.ExecuteCronTask(ctx, t)
 	}
+}
+
+// IsLastWeekdayOfMonth reports whether now is the last Monday-Friday of its calendar month.
+func IsLastWeekdayOfMonth(now time.Time) bool {
+	next := now.AddDate(0, 0, 1)
+	for next.Month() == now.Month() {
+		if next.Weekday() != time.Saturday && next.Weekday() != time.Sunday {
+			return false
+		}
+		next = next.AddDate(0, 0, 1)
+	}
+	return now.Weekday() != time.Saturday && now.Weekday() != time.Sunday
 }
 
 // ExecuteCronTask runs a single CronTask immediately and optionally pushes to Feishu/DingTalk.
@@ -50,6 +68,26 @@ func (e *Engine) ExecuteCronTask(ctx context.Context, task storage.CronTask) str
 		}
 	case "daily_review":
 		rep, err := e.GenerateReview(ctx, "daily", nil)
+		if err != nil {
+			msg = "失败: " + err.Error()
+		} else {
+			msg = "已生成: " + rep.Title
+			if task.PushBot {
+				notify.SendAll(ctx, e.cfgMgr.Get(), rep.Title, rep.Content)
+			}
+		}
+	case "weekly_review":
+		rep, err := e.GenerateReview(ctx, "weekly", nil)
+		if err != nil {
+			msg = "失败: " + err.Error()
+		} else {
+			msg = "已生成: " + rep.Title
+			if task.PushBot {
+				notify.SendAll(ctx, e.cfgMgr.Get(), rep.Title, rep.Content)
+			}
+		}
+	case "monthly_review":
+		rep, err := e.GenerateReview(ctx, "monthly", nil)
 		if err != nil {
 			msg = "失败: " + err.Error()
 		} else {

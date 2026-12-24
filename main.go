@@ -21,6 +21,8 @@ import (
 	"github.com/dyike/CortexGo/internal/config"
 	"github.com/dyike/CortexGo/internal/livetrade"
 	"github.com/dyike/CortexGo/internal/market"
+	"github.com/dyike/CortexGo/internal/monitor"
+	"github.com/dyike/CortexGo/internal/notify"
 	"github.com/dyike/CortexGo/internal/storage"
 )
 
@@ -31,6 +33,7 @@ func main() {
 	startInTray := flag.Bool("tray", false, "start minimized in the system tray without opening the main window")
 	liveDaemon := flag.Bool("live-daemon", false, "run the AI live paper trading room headlessly")
 	untilClose := flag.Bool("until-close", false, "with --live-daemon, exit cleanly after the current US/HK trading day closes (waits through HKEX lunch break)")
+	reviewKind := flag.String("review", "", "generate and archive a trade review report (daily|weekly|monthly) and exit")
 	flag.Parse()
 
 	cfgMgr, err := config.NewManager(*configPath)
@@ -45,6 +48,17 @@ func main() {
 	defer db.Close()
 
 	marketSvc := market.NewService()
+	if *reviewKind != "" {
+		monEng := monitor.NewEngine(cfgMgr, db, marketSvc)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		rep, err := monEng.GenerateTradeReview(ctx, *reviewKind, time.Now(), nil)
+		cancel()
+		if err != nil {
+			log.Fatalf("generate %s review: %v", *reviewKind, err)
+		}
+		fmt.Printf("=== %s (%s · #%d · %s) ===\n\n%s\n", rep.Title, rep.ReportDate, rep.ID, rep.Model, rep.Content)
+		return
+	}
 	if *liveDaemon {
 		runLiveDaemon(cfgMgr, db, marketSvc, *untilClose)
 		return
@@ -172,6 +186,30 @@ func main() {
 func runLiveDaemon(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Service, untilClose bool) {
 	eng := livetrade.NewEngine(cfgMgr, db, marketSvc)
 	defer eng.Close()
+	monEng := monitor.NewEngine(cfgMgr, db, marketSvc)
+
+	triggerPeriodicReviews := func(now time.Time) {
+		kinds := []string{"daily"}
+		if now.Weekday() == time.Friday {
+			kinds = append(kinds, "weekly")
+		}
+		if monitor.IsLastWeekdayOfMonth(now) {
+			kinds = append(kinds, "monthly")
+		}
+		go func(ts time.Time, list []string) {
+			for _, k := range list {
+				rCtx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+				rep, err := monEng.GenerateTradeReview(rCtx, k, ts, nil)
+				cancel()
+				if err != nil {
+					log.Printf("[REVIEW] 自动生成 %s 复盘失败: %v", k, err)
+					continue
+				}
+				log.Printf("[REVIEW] 已归档 %s (#%d · %s)", rep.Title, rep.ID, rep.Model)
+				notify.SendAll(context.Background(), cfgMgr.Get(), rep.Title, rep.Content)
+			}
+		}(now, kinds)
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -321,15 +359,22 @@ func runLiveDaemon(cfgMgr *config.Manager, db *storage.DB, marketSvc *market.Ser
 				}
 			}
 			benchCode := market.DisplayCode(cur.BenchmarkSymbol)
+			hbSym := cur.CurrencySymbol
+			if hbSym == "" {
+				hbSym = currSym
+			}
 			log.Printf("[HEARTBEAT] phase=%s | equity=%s%s (%+.2f%%) | %s=%+.2f%% | alpha=%+.2f%% | realized=%s%s | fees=%s%s | pos=[%s] | next=%s",
-				cur.SessionPhase, currSym, cur.TotalEquity.StringFixed(2), cur.TotalReturnPct,
+				cur.SessionPhase, hbSym, cur.TotalEquity.StringFixed(2), cur.TotalReturnPct,
 				benchCode, cur.BenchmarkRetPct, cur.AlphaPct,
-				currSym, cur.RealizedPnLUSD.StringFixed(2), currSym, cur.TotalFeesUSD.StringFixed(4), posStr,
+				hbSym, cur.RealizedPnLUSD.StringFixed(2), hbSym, cur.TotalFeesUSD.StringFixed(4), posStr,
 				cur.NextRunAt.Local().Format("15:04:05"))
 		case <-closeCheck.C:
 			cur := eng.SnapshotState()
 			// Handle automatic market rotation (e.g. HK closed at 16:00 -> auto rotated to US).
 			if cur.Market != activeMkt {
+				if startedAuto {
+					triggerPeriodicReviews(time.Now())
+				}
 				if untilClose && startedAuto {
 					log.Printf("[EOD] %s已收盘，自动切往下一市场 %s，--until-close 模式正常结束。", mktName, mktLabelFor(cur.Market))
 					return
