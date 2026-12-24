@@ -1038,29 +1038,40 @@ func TestAntiOvertradingGuardrails(t *testing.T) {
 		t.Fatalf("expected same-symbol BUY cooldown rejection, got %v", err)
 	}
 
-	// 2. Non-stop-loss SELL within 30m of BUY -> blocked (anti-churn)
-	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: 0.15}}
+	// 2. Non-stop-loss SELL within 60m of BUY (even at -1.8%, above -2.5% hard stop) -> blocked (anti-churn)
+	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: -1.8}}
 	if err := e.checkAntiOvertrading(now, "hk", "SELL", "hk07552", snap); err == nil || !strings.Contains(err.Error(), "持仓冷却风控") {
-		t.Fatalf("expected non-stop-loss SELL cooldown rejection, got %v", err)
+		t.Fatalf("expected non-stop-loss SELL cooldown rejection at -1.8%%, got %v", err)
 	}
 
-	// 3. Hard stop-loss SELL (<= -1.5%) MUST bypass cooldown!
-	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: -1.8}}
+	// 3. Hard stop-loss SELL (<= -2.5%) MUST bypass cooldown!
+	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: -2.8}}
 	if err := e.checkAntiOvertrading(now, "hk", "SELL", "hk07552", snap); err != nil {
 		t.Fatalf("expected hard stop-loss SELL to bypass cooldown, got %v", err)
 	}
 
-	// 4. Global 15m flip cooldown after SELL -> blocks buying another stock 5m later
+	// 4. Global 30m flip cooldown after SELL -> blocks buying another stock 15m later
 	snapFlip := EngineSnapshot{
 		Trades: []storage.LiveTrade{
-			{Side: "SELL", Symbol: "hk07552", ExecutedAt: now.Add(-5 * time.Minute)},
+			{Side: "SELL", Symbol: "hk07552", RealizedPnL: "12.00", ExecutedAt: now.Add(-15 * time.Minute)},
 		},
 	}
 	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk03690", snapFlip); err == nil || !strings.Contains(err.Error(), "反手冷静期") {
 		t.Fatalf("expected flip cooldown rejection, got %v", err)
 	}
 
-	// 5. Daily 4-buy hard cap -> blocks 5th BUY of the day
+	// 5. Same-day stopped-out re-entry ban -> blocks re-buying MP even 90m after losing SELL!
+	usNow := time.Date(2026, 12, 23, 11, 30, 0, 0, newYork)
+	snapWhipsaw := EngineSnapshot{
+		Trades: []storage.LiveTrade{
+			{Side: "SELL", Symbol: "usMP", RealizedPnL: "-2.11", ExecutedAt: usNow.Add(-90 * time.Minute)},
+		},
+	}
+	if err := e.checkAntiOvertrading(usNow, "us", "BUY", "usMP", snapWhipsaw); err == nil || !strings.Contains(err.Error(), "止损禁买回风控") {
+		t.Fatalf("expected same-day stopped-out re-entry ban for usMP, got %v", err)
+	}
+
+	// 6. Daily 4-buy hard cap -> blocks 5th BUY of the day
 	snapMax := EngineSnapshot{
 		Trades: []storage.LiveTrade{
 			{Side: "BUY", Symbol: "hk03033", ExecutedAt: now.Add(-200 * time.Minute)},
@@ -1166,5 +1177,66 @@ func TestPerMarketIsolationHKAndUS(t *testing.T) {
 	s3 := eng.SnapshotState()
 	if s3.BudgetRemainingUSD.StringFixed(2) != "220.00" {
 		t.Fatalf("expected BudgetRemainingUSD clamped to broker cash 220.00, got %s", s3.BudgetRemainingUSD.StringFixed(2))
+	}
+}
+
+func TestUSLongbridgeShareSizingAndCostWall(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfgMgr.Update(func(c *config.Config) {
+		c.LiveMarket = config.LiveMarketUS
+		c.LiveExecutionMode = config.LiveModeLongbridge
+		c.LiveMaxBudgetUSD = 500
+		c.LiveMaxPositionPct = 35
+		c.LiveWatchlist = []string{"usMP", "usQQQ"}
+	})
+	db, err := storage.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 12, 23, 10, 15, 0, 0, newYork)
+	feed := &mockFeed{
+		status: FeedStatus{Connected: true, Subscribed: 2},
+		quotes: map[string]QuoteSnapshot{
+			"usMP":  {Symbol: "usMP", Last: decimal.NewFromFloat(43.47), Bid1: decimal.NewFromFloat(43.45), Ask1: decimal.NewFromFloat(43.47), QuoteTime: now, ReceivedAt: now},
+			"usQQQ": {Symbol: "usQQQ", Last: decimal.NewFromFloat(672.00), QuoteTime: now, ReceivedAt: now},
+		},
+	}
+	broker := &mockBroker{
+		info: BrokerAccountInfo{
+			Connected:     true,
+			Channel:       "lb_papertrading",
+			Currency:      "USD",
+			AvailableCash: decimal.NewFromInt(1000000),
+			NetAssets:     decimal.NewFromInt(1000000),
+			Positions:     map[string]decimal.Decimal{},
+		},
+	}
+
+	eng := NewEngineWithDeps(cfgMgr, db, nil, feed, nil)
+	defer eng.Close()
+	eng.broker = broker
+	eng.now = func() time.Time { return now }
+
+	// 1. Small $87 order (2 shares of MP -> 2.30% round-trip cost > 2.0% hard wall) MUST be rejected!
+	if _, err := eng.ExecuteManualOrder("BUY", "usMP", 87.0, "tiny costly order"); err == nil || !strings.Contains(err.Error(), "交易成本风控") {
+		t.Fatalf("expected hard 2.0%% round-trip cost wall rejection for $87 MP order, got: %v", err)
+	}
+
+	// 2. $131.97 order for MP @ $43.47 MUST fill all 3 shares (NOT silently truncate to 2 shares due to +20bps limit buffer!)
+	tr, err := eng.ExecuteManualOrder("BUY", "usMP", 131.97, "3 shares MP")
+	if err != nil {
+		t.Fatalf("expected valid 3-share MP BUY, got err: %v", err)
+	}
+	if len(broker.submitted) != 1 || broker.submitted[0].Quantity != 3 {
+		t.Fatalf("expected 3 shares submitted to broker, got %+v", broker.submitted)
+	}
+	if tr.Shares != "3.000000" {
+		t.Fatalf("expected 3.000000 shares filled, got %s", tr.Shares)
 	}
 }

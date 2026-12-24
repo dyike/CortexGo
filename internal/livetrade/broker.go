@@ -514,7 +514,10 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 				currSym, req.NotionalUSD.StringFixed(2), currSym, mcfg.MinNotionalUSD.StringFixed(0))
 		}
 
-		// Compute strict board-lot shares (US: lotSize=1; HK: exact multiple of HKEX LotSize)
+		// Compute strict board-lot shares (US: lotSize=1; HK: exact multiple of HKEX LotSize).
+		// Size integer shares against actual refPrice (ask1/last), NOT the +20bps protective
+		// limit buffer, so an AI request for 3 shares ($132) isn't silently truncated to 2 shares
+		// ($87) which would spike fixed platform-fee drag by 50%.
 		estFeeInit := EstimateOrderFee(canon, req.NotionalUSD, true, mcfg.FeeRate)
 		maxNetNotional := allowedCash.Sub(estFeeInit)
 		if maxNetNotional.IsNegative() {
@@ -525,15 +528,15 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 			targetNotional = maxNetNotional
 		}
 		lotDec := decimal.NewFromInt(lotSize)
-		oneLotCost := limitPrice.Mul(lotDec)
-		lots := targetNotional.Div(oneLotCost).Floor().IntPart()
+		oneLotRefCost := refPrice.Mul(lotDec)
+		lots := targetNotional.Div(oneLotRefCost).Floor().IntPart()
 		if lots <= 0 {
 			if isHK {
 				return storage.LiveTrade{}, fmt.Errorf("港股整手下单需至少 1 手：%s 每手 %d 股约 %s%s > 本次可用限额 %s%s",
-					market.DisplayCode(canon), lotSize, currSym, oneLotCost.StringFixed(2), currSym, targetNotional.StringFixed(2))
+					market.DisplayCode(canon), lotSize, currSym, oneLotRefCost.StringFixed(2), currSym, targetNotional.StringFixed(2))
 			}
-			return storage.LiveTrade{}, fmt.Errorf("长桥整股下单需至少 1 股：%s 限价 %s%s > 本次可用限额 %s%s（请选低单价标的或调高交易上限）",
-				market.DisplayCode(canon), currSym, limitPrice.StringFixed(2), currSym, targetNotional.StringFixed(2))
+			return storage.LiveTrade{}, fmt.Errorf("长桥整股下单需至少 1 股：%s 参考价 %s%s > 本次可用限额 %s%s（请选低单价标的或调高交易上限）",
+				market.DisplayCode(canon), currSym, refPrice.StringFixed(2), currSym, targetNotional.StringFixed(2))
 		}
 		qty := uint64(lots * lotSize)
 
@@ -553,6 +556,16 @@ func (e *Engine) executeBrokerOrder(ctx context.Context, req FillRequest, mcfg M
 		if mcfg.MinNotionalUSD.IsPositive() && estNotional.LessThan(mcfg.MinNotionalUSD) {
 			return storage.LiveTrade{}, fmt.Errorf("触发最小下单额风控：整手实际成交额 %s%s 低于最小门槛 %s%s（避免小单被固定平台费侵蚀）",
 				currSym, estNotional.StringFixed(2), currSym, mcfg.MinNotionalUSD.StringFixed(0))
+		}
+		// Hard code-level transaction cost wall: block inefficient small integer orders where
+		// round-trip fees + slippage exceed 2.0% (enforced whenever budget pool >= 200).
+		if budgetCapUSD.GreaterThanOrEqual(decimal.NewFromInt(200)) {
+			actualRefNotional := decimal.NewFromInt(int64(qty)).Mul(refPrice)
+			rtCostPct := EstimateRoundTripCostPct(canon, actualRefNotional, true, mcfg.SlippageBps, mcfg.FeeRate)
+			if rtCostPct > defaultMaxRoundTripCostPct {
+				return storage.LiveTrade{}, fmt.Errorf("触发交易成本风控：买入 %d 股 %s 成交额 %s%s 的往返成本高达 %.2f%%（硬上限 %.2f%%），拒绝为平台费打工",
+					qty, market.DisplayCode(canon), currSym, actualRefNotional.StringFixed(2), rtCostPct, defaultMaxRoundTripCostPct)
+			}
 		}
 
 		pos, exists, err := e.db.GetLivePosition(acc.ID, canon)

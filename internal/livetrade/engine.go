@@ -43,9 +43,10 @@ const (
 	defaultMaxPriceDriftPct    = 1.5
 	defaultMaxDailyDrawdownPct = 5.0
 	defaultMaxDailyBuys        = 4
-	defaultSymbolCooldownMin   = 30
-	defaultFlipCooldownMin     = 15
-	defaultHardStopPct         = -1.5
+	defaultSymbolCooldownMin   = 60
+	defaultFlipCooldownMin     = 30
+	defaultHardStopPct         = -2.5
+	defaultMaxRoundTripCostPct = 2.0
 )
 
 // EngineSnapshot is a thread-safe point-in-time view of the entire live trading room for UI rendering.
@@ -1676,6 +1677,7 @@ type snapshotTickerPayload struct {
 	OneLotCost            float64 `json:"one_lot_cost,omitempty"`
 	EstRoundTripCostPct   float64 `json:"est_round_trip_cost_pct,omitempty"`
 	CooldownRemainMin     int     `json:"cooldown_remain_min,omitempty"`
+	StoppedOutToday       bool    `json:"stopped_out_today,omitempty"`
 	Last                  float64 `json:"last"`
 	Bid1                  float64 `json:"bid1"`
 	Ask1                  float64 `json:"ask1"`
@@ -1929,6 +1931,7 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 		q := snap.Quotes[canon]
 		tp := e.buildTickerPayload(ctx, now, staleAge, canon, q)
 		tp.CooldownRemainMin = symbolCooldownRemainMin(now, canon, snap.Trades)
+		tp.StoppedOutToday = wasStoppedOutToday(now, marketLocation(mkt), canon, snap.Trades)
 		tickers = append(tickers, tp)
 	}
 
@@ -2051,6 +2054,12 @@ func (e *Engine) checkAntiOvertrading(now time.Time, mkt, action, canonSym strin
 		if todayBuys >= defaultMaxDailyBuys {
 			return fmt.Errorf("触发防高频风控：今日已开仓 %d 笔（上限 %d 笔），禁止继续频繁开仓", todayBuys, defaultMaxDailyBuys)
 		}
+		// Same-day stopped-out re-entry ban: once a symbol was sold at a loss today,
+		// forbid buying it back for the rest of the session to eliminate whipsaw churn.
+		if wasStoppedOutToday(now, loc, canonSym, snap.Trades) {
+			return fmt.Errorf("触发止损禁买回风控：%s 今日已止损亏损卖出，当日禁止再次买回（杜绝来回打脸交双倍手续费）",
+				market.DisplayCode(canonSym))
+		}
 		// Per-symbol cooldown: block splitting orders into consecutive bars or rapid re-entry
 		for _, tr := range snap.Trades {
 			if tr.Symbol == canonSym {
@@ -2100,6 +2109,18 @@ func (e *Engine) checkAntiOvertrading(now time.Time, mkt, action, canonSym strin
 	return nil
 }
 
+func wasStoppedOutToday(now time.Time, loc *time.Location, canon string, trades []storage.LiveTrade) bool {
+	todayKey := now.In(loc).Format("2006-01-02")
+	for _, tr := range trades {
+		if tr.Symbol == canon && tr.Side == "SELL" && tr.ExecutedAt.In(loc).Format("2006-01-02") == todayKey {
+			if rpnl, err := decimal.NewFromString(strings.TrimSpace(tr.RealizedPnL)); err == nil && rpnl.IsNegative() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func countTodayBuys(now time.Time, loc *time.Location, trades []storage.LiveTrade) int {
 	todayKey := now.In(loc).Format("2006-01-02")
 	n := 0
@@ -2146,11 +2167,11 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 
 交易纪律与风控红线（以下均为系统代码级硬校验，违规会被直接拦截）：
 1. 每根 %d 分钟 K 线收盘做一次决策，仅输出一个结构化动作：BUY、SELL 或 HOLD；symbol 输出 5 位港股代码（如 09988、03690、01810、03033、07226、07552）。
-2. 只能买入 watchlist 中且 stale=false 且 cooldown_remain_min=0 的标的；卖出只能针对已持仓标的。
+2. 只能买入 watchlist 中且 stale=false 且 cooldown_remain_min=0 且 stopped_out_today=false 的标的；卖出只能针对已持仓标的。
 3. 仓位、频次与熔断硬约束：%s；
    - **防高频上限**：每日最多开仓 %d 笔 BUY（当前已用见 risk.today_buy_count），严禁把一笔仓位拆成两根相邻 K 线连买（会付双倍 HK$15 平台费！）；
-   - **冷却期硬闸门**：同标的成交后 %d 分钟内禁拆单/禁反手；刚平仓后 %d 分钟内禁立即反手开新仓；买入后 %d 分钟内非触及 -1.5%% 硬止损禁短线洗盘；
-   - **最小单笔门槛**：港股长桥单笔买单必须 >= HK$8,000（避免 HK$5,000 小单被固定平台费反噬）；
+   - **冷却期与禁买回硬闸门**：同标的成交后 %d 分钟内禁拆单/禁反手；刚平仓后 %d 分钟内禁立即反手开新仓；买入后 %d 分钟内非触及 -2.5%% 硬止损禁短线洗盘；**当日止损亏损卖出过的标的（stopped_out_today=true）全天禁止再买回，严禁买→割→再买来回打脸！**
+   - **最小单笔门槛与成本红线**：港股长桥单笔买单必须 >= HK$8,000 且往返总成本 <= 2.0%%（系统代码硬拦截）；
    - 若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%% 熔断线），严禁 BUY，仅允许 HOLD 或 SELL 减仓止损。
 4. 真实港股交易成本核算（务必先算清成本再出手！）：
    - 港股实盘每笔固定 **HK$15 平台费** + 交易所/结算规费，正股另收 **0.10%% 双边印花税**（ETF 如 03033/02800/07226/07552 免印花税，成本显著更低）；
@@ -2162,7 +2183,7 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
    - 11:45 后临近午休、15:30 后临近收盘严控新开仓，避免无谓隔午/隔夜磨损。
 6. 相对强弱、舆情催化与低成本 ETF 优先：同等趋势下，优先选择免印花税的高流动性 ETF（03033 / 02800 / 07226 做多，07552 弱市对冲）或高确定性科网龙头（09988/03690/01810/09618），但严禁在 30 分钟内多空来回打脸。
 7. 止损与止盈纪律：
-   - 对已持仓标的，若单票浮亏超过 -1.5%% ~ -2.0%% 或放量有效跌破日内 VWAP / MA20 关键支撑，果断 SELL 止损；
+   - 注意建仓成本（avg_cost）已包含固定平台费，**严禁把固定手续费造成的假浮亏误当止损**；单票只有价格真正有效跌破入场价并触发 **-2.5%%** 以上止损红线且放量破位 VWAP/MA20 时才果断 SELL 止损，绝不因 15 分钟内微小震荡洗盘交双倍手续费；
    - 盈利持仓若沿均线/VWAP 上行则耐心持有让利润奔跑（不要刚赚 +0.3%% 就急着卖掉白交手续费）；若浮盈已显著覆盖往返成本且出现放量滞涨或跌破 MA5，再一次性止盈。
 8. 输出要求：
    - monologue：第一人称中文 2-4 句，给出资深盘手点评（必须包含恒指/02800 强弱、关键标的 VWAP/均线与 est_round_trip_cost_pct 成本赔率评估）。
@@ -2183,8 +2204,8 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 
 交易纪律与风控红线（以下均为系统代码级硬校验）：
 1. 每根 %d 分钟 K 线收盘做一次决策，仅输出一个结构化动作：BUY、SELL 或 HOLD。
-2. 只能买入 watchlist 中且 stale=false 且 cooldown_remain_min=0 的标的；卖出只能针对已持仓标的。
-3. 仓位、频次与熔断硬约束：%s；每日最多开仓 %d 笔 BUY（见 risk.today_buy_count），同标的成交后 %d 分钟内禁拆单或反手，刚平仓后 %d 分钟内禁立即反手追单；若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%%），严禁 BUY。
+2. 只能买入 watchlist 中且 stale=false 且 cooldown_remain_min=0 且 stopped_out_today=false 的标的；卖出只能针对已持仓标的。
+3. 仓位、频次与熔断硬约束：%s；每日最多开仓 %d 笔 BUY（见 risk.today_buy_count），同标的成交后 %d 分钟内禁拆单或反手，刚平仓后 %d 分钟内禁立即反手追单；**当日止损亏损卖出过的标的（stopped_out_today=true）全天禁止再次买回（代码硬拦截，严禁买→止损→又追买同一标的来回交手续费）**；单笔往返总成本 > 2.0%% 会被代码硬拦截；若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%%），严禁 BUY。
 4. 真实交易成本与波段空间：每个标的已给出精确的 est_round_trip_cost_pct（已计入平台费、规费与滑点）。只做高赔率日内波段（expected_hourly_move_pct >= 2.2 * est_round_trip_cost_pct），拒绝为微小噪音频繁换手；不追 range_pos_pct > 85%% 且 RSI6 > 75 的短期尖顶。
 5. 时段节奏纪律（结合 session.phase 与 minutes_to_close）：
    - open_drive（开盘前15分钟）：波动剧烈、假突破多，提高确认门槛；
@@ -2192,7 +2213,7 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
    - closing_bell（收盘前15分钟）：严控隔夜风险，优先评估止盈或削减弱势仓位。
 6. 相对强弱、舆情催化与量价共振：结合 benchmark（QQQ）和 sentiment（7x24 实时舆情主线）综合判断——顺应「舆情共振 / 避险共振」，回避 BEARISH 标的做多；大盘走弱时可关注逆势领涨或 1x 反向对冲 ETF（PSQ）。
 7. 止损与止盈纪律：
-   - 对已持仓标的，若单票浮亏超过 -1.5%% ~ -1.8%% 或放量跌破日内 VWAP / MA20 关键支撑，果断 SELL 止损；
+   - 注意建仓成本（avg_cost）已计入 $0.99 固定平台费，小资金单票开仓瞬间即带约 -0.7%%~-1.0%% 费用浮亏，**严禁把建仓手续费叠加小幅正常波动误判为止损**；只有真正有效跌破入场价、综合浮亏超过 **-2.5%% ~ -3.0%%** 且放量破位 VWAP/MA20 时才果断 SELL 止损，买入 60 分钟内非触及 -2.5%% 硬止损禁止短线洗盘；
    - 盈利持仓耐心持有让利润奔跑，不要在刚覆盖手续费时就急于卖出；极端超买（RSI6 > 85）滞涨或跌破 MA5 再一次性止盈。
 8. 输出要求：
    - monologue：第一人称中文 2-4 句，给出像专业盘手一样的盘面点评（QQQ 强弱、关键标的 VWAP/均线/量比、est_round_trip_cost_pct 成本赔率与风控）。
