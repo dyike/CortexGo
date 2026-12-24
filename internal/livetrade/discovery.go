@@ -410,7 +410,7 @@ func (e *Engine) ExecuteManualOrder(side, symbol string, notionalUSD float64, re
 		SlippageBps:         decimal.NewFromFloat(cfg.LiveSlippageBps),
 		FeeRate:             decimal.NewFromFloat(cfg.LiveFeeRate),
 		MinNotionalUSD:      decimal.NewFromInt(1),
-		MaxPositionPct:      decimal.NewFromFloat(cfg.LiveMaxPositionPct),
+		MaxPositionPct:      decimal.NewFromFloat(EffectiveMaxPositionPct(cfg, activeMkt)),
 		MaxSpreadPct:        decimal.NewFromFloat(defaultMaxSpreadPct),
 		MaxDailyDrawdownPct: decimal.NewFromFloat(defaultMaxDailyDrawdownPct),
 	}

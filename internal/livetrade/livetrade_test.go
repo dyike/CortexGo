@@ -1071,13 +1071,11 @@ func TestAntiOvertradingGuardrails(t *testing.T) {
 		t.Fatalf("expected same-day stopped-out re-entry ban for usMP, got %v", err)
 	}
 
-	// 6. Daily 4-buy hard cap -> blocks 5th BUY of the day
+	// 6. Daily 2-buy hard cap -> blocks 3rd BUY of the day
 	snapMax := EngineSnapshot{
 		Trades: []storage.LiveTrade{
 			{Side: "BUY", Symbol: "hk03033", ExecutedAt: now.Add(-200 * time.Minute)},
-			{Side: "BUY", Symbol: "hk09988", ExecutedAt: now.Add(-160 * time.Minute)},
-			{Side: "BUY", Symbol: "hk01810", ExecutedAt: now.Add(-120 * time.Minute)},
-			{Side: "BUY", Symbol: "hk03690", ExecutedAt: now.Add(-80 * time.Minute)},
+			{Side: "BUY", Symbol: "hk09988", ExecutedAt: now.Add(-120 * time.Minute)},
 		},
 	}
 	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk01211", snapMax); err == nil || !strings.Contains(err.Error(), "防高频风控") {
@@ -1223,20 +1221,78 @@ func TestUSLongbridgeShareSizingAndCostWall(t *testing.T) {
 	eng.broker = broker
 	eng.now = func() time.Time { return now }
 
-	// 1. Small $87 order (2 shares of MP -> 2.30% round-trip cost > 2.0% hard wall) MUST be rejected!
+	// 1. Small $87 order (2 shares of MP -> 2.38% round-trip cost > 1.50% hard wall) MUST be rejected!
 	if _, err := eng.ExecuteManualOrder("BUY", "usMP", 87.0, "tiny costly order"); err == nil || !strings.Contains(err.Error(), "交易成本风控") {
-		t.Fatalf("expected hard 2.0%% round-trip cost wall rejection for $87 MP order, got: %v", err)
+		t.Fatalf("expected hard 1.50%% round-trip cost wall rejection for $87 MP order, got: %v", err)
 	}
 
-	// 2. $131.97 order for MP @ $43.47 MUST fill all 3 shares (NOT silently truncate to 2 shares due to +20bps limit buffer!)
-	tr, err := eng.ExecuteManualOrder("BUY", "usMP", 131.97, "3 shares MP")
+	// 2. Concentrated $220 order (55% cap on $500 small pool -> 5 shares @ $43.47 = $217.35, ~1.01% round-trip cost) MUST fill all 5 shares!
+	tr, err := eng.ExecuteManualOrder("BUY", "usMP", 220.0, "5 shares MP")
 	if err != nil {
-		t.Fatalf("expected valid 3-share MP BUY, got err: %v", err)
+		t.Fatalf("expected valid 5-share MP BUY on small $500 pool, got err: %v", err)
 	}
-	if len(broker.submitted) != 1 || broker.submitted[0].Quantity != 3 {
-		t.Fatalf("expected 3 shares submitted to broker, got %+v", broker.submitted)
+	if len(broker.submitted) != 1 || broker.submitted[0].Quantity != 5 {
+		t.Fatalf("expected 5 shares submitted to broker, got %+v", broker.submitted)
 	}
-	if tr.Shares != "3.000000" {
-		t.Fatalf("expected 3.000000 shares filled, got %s", tr.Shares)
+	if tr.Shares != "5.000000" {
+		t.Fatalf("expected 5.000000 shares filled, got %s", tr.Shares)
+	}
+}
+
+func TestSwingStrategyRiskPolicy(t *testing.T) {
+	// 1. Small US Longbridge pool ($500) concentrates up to 55% to keep fixed $0.99 fee < 1%
+	smallCfg := config.Config{LiveExecutionMode: config.LiveModeLongbridge, LiveMaxBudgetUSD: 500, LiveMaxPositionPct: 35}
+	if got := EffectiveMaxPositionPct(smallCfg, config.LiveMarketUS); got != 55 {
+		t.Fatalf("expected 55%% effective cap for $500 US pool, got %.1f%%", got)
+	}
+	bigCfg := config.Config{LiveExecutionMode: config.LiveModeLongbridge, LiveMaxBudgetUSD: 5000, LiveMaxPositionPct: 35}
+	if got := EffectiveMaxPositionPct(bigCfg, config.LiveMarketUS); got != 35 {
+		t.Fatalf("expected 35%% effective cap for $5000 US pool, got %.1f%%", got)
+	}
+
+	// 2. ATR dynamic stop scales smoothly between -2.5% (low-vol ETF) and -6.0% (high-vol stock)
+	if s := ComputeDynamicStopPct(0.6); s != -2.5 {
+		t.Fatalf("expected -2.5%% floor stop for low-vol ETF, got %.2f%%", s)
+	}
+	if s := ComputeDynamicStopPct(2.4); s != -4.8 {
+		t.Fatalf("expected -4.8%% dynamic stop for 2.4%% hourly ATR, got %.2f%%", s)
+	}
+	if s := ComputeDynamicStopPct(5.0); s != -6.0 {
+		t.Fatalf("expected -6.0%% cap stop for extreme vol, got %.2f%%", s)
+	}
+
+	// 3. Trailing stop activates at +2.5% (breakeven +0.5%) and trails winners >= +5%
+	if _, active := ComputeTrailingFloorPct(1.8, 1.5); active {
+		t.Fatalf("trailing stop must not activate below +2.5%%")
+	}
+	if fl, active := ComputeTrailingFloorPct(3.2, 1.5); !active || fl != 0.5 {
+		t.Fatalf("expected breakeven +0.5%% floor at +3.2%% peak, got active=%v floor=%.2f", active, fl)
+	}
+	if fl, active := ComputeTrailingFloorPct(7.5, 1.5); !active || fl != 5.7 {
+		t.Fatalf("expected trailing floor 5.7%% at +7.5%% peak, got active=%v floor=%.2f", active, fl)
+	}
+
+	// 4. Anti-chasing blocks chasing MP at +7.74% near top of range (last night's mistake!)
+	mpChased := snapshotTickerPayload{Symbol: "MP", Last: 44.20, VWAP: 43.00, ChangePct: 7.74, RangePosPct: 91.0, RSI6: 74}
+	if err := CheckEntryQuality("usMP", mpChased); err == nil || !strings.Contains(err.Error(), "防追高风控") {
+		t.Fatalf("expected anti-chase rejection for MP +7.74%%, got %v", err)
+	}
+	// Clean +2.2% pullback entry in daily uptrend passes
+	cleanEntry := snapshotTickerPayload{Symbol: "NVDA", Last: 138.0, VWAP: 137.4, ChangePct: 2.2, RangePosPct: 62.0, RSI6: 58, DailyTrend: "uptrend", DistFromMA20DayPct: 3.1}
+	if err := CheckEntryQuality("usNVDA", cleanEntry); err != nil {
+		t.Fatalf("expected clean uptrend pullback entry to pass, got %v", err)
+	}
+	// Deep daily downtrend (-7% below MA20) rejected for non-hedge stocks
+	downtrend := snapshotTickerPayload{Symbol: "TSLA", Last: 310.0, ChangePct: 1.1, RangePosPct: 55, DailyTrend: "downtrend", DistFromMA20DayPct: -7.2}
+	if err := CheckEntryQuality("usTSLA", downtrend); err == nil || !strings.Contains(err.Error(), "趋势过滤风控") {
+		t.Fatalf("expected deep downtrend rejection, got %v", err)
+	}
+
+	// 5. Fee-inflated unrealized loss (-2.4% with only -1.2% actual price drop) does NOT breach hard stop!
+	now := time.Now()
+	pos := LivePositionView{Symbol: "usMP", AvgCost: decimal.NewFromFloat(43.97), LastPrice: decimal.NewFromFloat(42.95), UnrealizedPct: -2.32}
+	rm := computePositionRisk(now, pos, decimal.NewFromFloat(43.47), now.Add(-20*time.Minute), 0, 2.2, true)
+	if rm.BreachedHardStop {
+		t.Fatalf("expected -1.2%% price dip on 2.2%%-ATR stock NOT to breach dynamic stop %.2f%%", rm.DynamicStopPct)
 	}
 }
