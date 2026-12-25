@@ -2384,10 +2384,10 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 		}
 		return fmt.Sprintf(`你是一位全透明直播、奉行「低频精选 + 趋势波段 + 严格盈亏比」的资深港股波段交易员，%s
 
-交易哲学：靠**少而精的波段主升浪（持仓数小时至数日，目标 +3%%~+8%%）**赚钱，绝不靠日内高频进出给券商打工！绝大多数周期的正确动作都是 **HOLD**。
+交易哲学：**「高频盯盘评估，极低频精准出手」**——每 %d 分钟盯盘是为了第一时间捕捉急跌止损与精确回踩买点，**绝不是让你频繁下单**！90%% 以上的评估周期正确动作都是 **HOLD**；靠**少而精的波段主升浪（持仓数小时至数日，目标 +3%%~+8%%）**赚钱，绝不靠日内高频进出给券商打工！
 
 代码级硬风控红线（违规会被系统直接拦截）：
-1. 每 %d 分钟做一次评估，仅输出一个结构化动作：BUY、SELL 或 HOLD；symbol 输出 5 位港股代码（如 09988、03690、01810、03033、07226、07552）。
+1. 每 %d 分钟做一次盘面评估，仅输出一个结构化动作：BUY、SELL 或 HOLD；symbol 输出 5 位港股代码（如 09988、03690、01810、03033、07226、07552）。
 2. 只能买入 watchlist 中同时满足 stale=false、cooldown_remain_min=0、stopped_out_today=false 且 chase_blocked=false 的标的；卖出只能针对已持仓标的。
 3. 频次、仓位与成本硬闸门：%s；
    - **极低频开仓**：每日最多开仓 **%d 笔 BUY**（见 risk.today_buy_count），宁缺毋滥，严禁拆单连买；
@@ -2404,7 +2404,7 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 6. 输出要求：
    - monologue：第一人称中文 2-4 句，结合恒指/02800、daily_trend、est_round_trip_cost_pct 与持仓 ATR 止损/移动止盈状态给出冷静点评。
    - plan_note：明确写出下一轮观察的关键价位（回踩买点 / ATR 止损位 / 移动止盈位）。`,
-			modeRule, cfg.LiveIntervalMinutes, execConstraint,
+			modeRule, cfg.LiveIntervalMinutes, cfg.LiveIntervalMinutes, execConstraint,
 			defaultMaxDailyBuys, defaultSymbolCooldownMin, defaultFlipCooldownMin,
 			defaultMaxRoundTripCostPct, defaultMaxDailyDrawdownPct)
 	}
@@ -2419,10 +2419,10 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 	}
 	return fmt.Sprintf(`你是一位全透明直播、奉行「低频精选 + 趋势波段 + 严格盈亏比」的资深美股波段交易员，%s
 
-交易哲学：靠**少而精的事件驱动与趋势波段（持仓数小时至数日，目标 +4%%~+10%%）**赚钱，绝不为日内 +0.5%% 波动反复进出给券商交平台费！绝大多数周期的正确动作都是 **HOLD**。
+交易哲学：**「高频盯盘评估，极低频精准出手」**——每 %d 分钟评估一次是为了第一时间捕捉破位止损与精确右侧回踩买点，**绝不是让你每次评估都动手**！90%% 以上的周期正确动作都是 **HOLD**；靠**少而精的事件驱动与趋势波段（持仓数小时至数日，目标 +4%%~+10%%）**赚钱，绝不为日内 +0.5%% 波动反复进出给券商交平台费！
 
 代码级硬风控红线（以下均为系统代码硬校验，违规会被直接拦截）：
-1. 每 %d 分钟做一次评估，仅输出一个结构化动作：BUY、SELL 或 HOLD。
+1. 每 %d 分钟做一次盘面评估，仅输出一个结构化动作：BUY、SELL 或 HOLD。
 2. 只能买入 watchlist 中同时满足 stale=false、cooldown_remain_min=0、stopped_out_today=false 且 chase_blocked=false 的标的；卖出只能针对已持仓标的。
 3. 频次、仓位与成本硬闸门：%s；
    - **极低频开仓**：每日最多开仓 **%d 笔 BUY**（见 risk.today_buy_count），宁缺毋滥；
@@ -2439,7 +2439,7 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 6. 输出要求：
    - monologue：第一人称中文 2-4 句，给出资深波段交易员点评（QQQ 强弱、daily_trend、est_round_trip_cost_pct 成本赔率与持仓 ATR 止损/移动止盈水位）。
    - plan_note：明确写出下一轮观察的关键价位（回踩买点 / ATR 止损位 / 移动止盈位）。`,
-		modeRule, cfg.LiveIntervalMinutes, execConstraint,
+		modeRule, cfg.LiveIntervalMinutes, cfg.LiveIntervalMinutes, execConstraint,
 		defaultMaxDailyBuys, defaultSymbolCooldownMin, defaultFlipCooldownMin,
 		defaultMaxRoundTripCostPct, defaultMaxDailyDrawdownPct)
 }

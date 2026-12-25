@@ -101,7 +101,7 @@ func Default() Config {
 		LiveHKMaxBudgetHKD:  50000.0,
 		LiveInitialCash:     100.0,
 		LiveHKInitialCash:   50000.0,
-		LiveIntervalMinutes: 5,
+		LiveIntervalMinutes: 10,
 		LiveStaleSeconds:    30,
 		LiveSlippageBps:     5.0,
 		LiveFeeRate:         0.0005,

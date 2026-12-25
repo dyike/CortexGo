@@ -277,7 +277,7 @@ func (e *Engine) GenerateTradeReview(ctx context.Context, kind string, now time.
 
 	cfg := e.cfgMgr.Get()
 	modelID := cfg.FastModel
-	if cfg.DeepModel != "" {
+	if modelID == "" {
 		modelID = cfg.DeepModel
 	}
 
