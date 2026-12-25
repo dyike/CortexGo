@@ -13,26 +13,28 @@ import (
 )
 
 const (
-	// Swing / positive-expectancy strategy hard parameters.
-	swingMaxDailyBuys        = 2     // Force selectivity: at most 2 new entries per trading day
-	swingSymbolCooldownMin   = 60    // No rapid same-symbol churn or split orders
-	swingFlipCooldownMin     = 45    // Wait 45m after any SELL before opening a new BUY
-	swingMinHoldMin          = 60    // Hold at least 60m unless ATR hard stop or trailing profit triggers
-	swingMaxRoundTripCostPct = 1.50  // Hard cost ceiling: reject inefficient orders above 1.50% round-trip friction
-	swingMinHardStopPct      = -2.5  // Floor stop-loss (prevents entry fee + noise false triggers)
-	swingMaxHardStopPct      = -6.0  // Cap stop-loss on ultra-volatile names
-	swingTrailingActivatePct = 2.5   // Activate breakeven / trailing floor once unrealized profit reaches +2.5%
-	swingChaseChangePct      = 6.0   // Block chasing intraday spikes already up > +6.0%
-	swingChaseVWAPDistPct    = 2.5   // ...when extended > +2.5% above VWAP or at top of range
-	swingChaseRangePosPct    = 85.0  // Top 15% of intraday range
-	swingExhaustionRSI       = 78.0  // Overbought RSI6 climax threshold
-	swingExhaustionRangePos  = 88.0  // Top 12% range with extreme RSI6
+	// Lightweight safety rails only (prevent runaway loops / duplicate clicks / hopeless micro-orders),
+	// NOT rigid strategy bans — strategy timing, re-entry, and trade count are decided by the AI
+	// based on expected edge vs. real transaction cost.
+	sanityMaxDailyBuys        = 8    // Runaway-loop safety ceiling; never blocks a genuine active trend day
+	sanityDuplicateCooldownMin = 10  // Prevent accidental duplicate/split orders on the same 10m bar
+	sanityMaxRoundTripCostPct = 2.50 // Hard floor only against hopeless micro-orders (>2.5% pure fee drag)
+
+	// Reference risk/exit analytics passed to the AI as decision context (advisory, not rigid vetoes).
+	refMinHardStopPct      = -2.5 // Baseline ATR stop floor (prevents entry fee + noise false triggers)
+	refMaxHardStopPct      = -6.0 // Cap reference stop on ultra-volatile names
+	refTrailingActivatePct = 2.5  // Reference profit level to start thinking about breakeven/trailing lock
+	refChaseChangePct      = 6.0  // Elevated chase-risk notice above +6% intraday
+	refChaseVWAPDistPct    = 2.5  // Extended > +2.5% above VWAP
+	refChaseRangePosPct    = 85.0 // Top 15% of intraday range
+	refExhaustionRSI       = 78.0 // Overbought RSI6 warning threshold
+	refExhaustionRangePos  = 88.0 // Top 12% range with high RSI6
 )
 
 // EffectiveMaxPositionPct returns the effective single-position concentration limit.
 // For small US Longbridge pools (<= $1,000), fixed $0.99/order platform fees require
 // concentrated 1-2 position sizing (up to 55%) so round-trip friction stays under ~0.8%
-// instead of fragmenting into $80-$130 mini-orders.
+// instead of fragmenting into costly mini-orders.
 func EffectiveMaxPositionPct(cfg config.Config, mkt string) float64 {
 	base := cfg.LiveMaxPositionPct
 	if base <= 0 || base > 100 {
@@ -47,30 +49,26 @@ func EffectiveMaxPositionPct(cfg config.Config, mkt string) float64 {
 	return base
 }
 
-// ComputeDynamicStopPct returns a negative percentage stop-loss scaled by the symbol's
+// ComputeDynamicStopPct returns a negative reference stop-loss percentage scaled by the symbol's
 // expected hourly volatility (ATR), bounded between -2.5% and -6.0%.
-// High-volatility stocks (e.g. MP / MSTR) get wider breathing room so routine 15m-30m noise
-// never shakes out a valid swing position, while low-vol ETFs keep tight -2.5% stops.
 func ComputeDynamicStopPct(hourlyMovePct float64) float64 {
 	if hourlyMovePct <= 0 || math.IsNaN(hourlyMovePct) || math.IsInf(hourlyMovePct, 0) {
-		return swingMinHardStopPct
+		return refMinHardStopPct
 	}
-	// Allow ~2.0x hourly ATR breathing room (minimum 2.5%, maximum 6.0%)
-	stop := -math.Max(math.Abs(swingMinHardStopPct), hourlyMovePct*2.0)
-	if stop < swingMaxHardStopPct {
-		stop = swingMaxHardStopPct
+	stop := -math.Max(math.Abs(refMinHardStopPct), hourlyMovePct*2.0)
+	if stop < refMaxHardStopPct {
+		stop = refMaxHardStopPct
 	}
 	return finiteOrZero(math.Round(stop*100) / 100)
 }
 
-// ComputeTrailingFloorPct returns the active trailing profit-protection floor (in % vs avg cost)
+// ComputeTrailingFloorPct returns the reference trailing profit-protection floor (in % vs avg cost)
 // once a position has reached peakUnrealizedPct >= +2.5%. Returns (0, false) if not yet activated.
 func ComputeTrailingFloorPct(peakUnrealizedPct, hourlyMovePct float64) (float64, bool) {
-	if peakUnrealizedPct < swingTrailingActivatePct {
+	if peakUnrealizedPct < refTrailingActivatePct {
 		return 0, false
 	}
 	if peakUnrealizedPct < 5.0 {
-		// Lock breakeven (+0.5% covers fees) while giving room to develop into a runner.
 		return 0.5, true
 	}
 	trailDist := math.Max(1.8, hourlyMovePct*1.2)
@@ -84,30 +82,37 @@ func ComputeTrailingFloorPct(peakUnrealizedPct, hourlyMovePct float64) (float64,
 	return finiteOrZero(math.Round(floor*100) / 100), true
 }
 
-// CheckEntryQuality enforces hard anti-chasing & exhaustion filters on BUY entries so the AI
-// cannot FOMO into vertical +7% spikes at the top of the day's range (like chasing MP at +7.74%).
-func CheckEntryQuality(canon string, tp snapshotTickerPayload) error {
+// AssessEntryRisk evaluates chase / exhaustion / counter-trend risk as transparent advisory context
+// for the AI trader ("low" | "elevated" | "high" + explanation), rather than hard-blocking valid
+// high-conviction breakouts during strong catalyst sessions.
+func AssessEntryRisk(canon string, tp snapshotTickerPayload) (level string, note string) {
 	code := market.DisplayCode(canon)
-	// 1. Parabolic spike chase guard: already up > +6% AND near intraday high or far above VWAP
-	if tp.ChangePct >= swingChaseChangePct {
-		aboveVWAP := tp.VWAP > 0 && tp.Last > 0 && ((tp.Last-tp.VWAP)/tp.VWAP*100) >= swingChaseVWAPDistPct
-		if tp.RangePosPct >= swingChaseRangePosPct || aboveVWAP {
-			return fmt.Errorf("触发防追高风控：%s 日内已暴涨 %+.2f%%（区间位置 %.0f%%），严禁在高潮末端追高接盘，请等待回踩 VWAP/均线再介入",
-				code, tp.ChangePct, tp.RangePosPct)
+	var notes []string
+	level = "low"
+
+	if tp.ChangePct >= refChaseChangePct {
+		aboveVWAP := tp.VWAP > 0 && tp.Last > 0 && ((tp.Last-tp.VWAP)/tp.VWAP*100) >= refChaseVWAPDistPct
+		if tp.RangePosPct >= refChaseRangePosPct || aboveVWAP {
+			level = "high"
+			notes = append(notes, fmt.Sprintf("日内已涨 %+.2f%% 且位于区间 %.0f%% 高位，追高需有强催化与持续放量支撑", tp.ChangePct, tp.RangePosPct))
+		} else {
+			level = "elevated"
+			notes = append(notes, fmt.Sprintf("日内涨幅较大(%+.2f%%)，注意控制成本与回撤空间", tp.ChangePct))
 		}
 	}
-	// 2. Short-term climax exhaustion guard: extreme RSI6 + pinned at intraday high
-	if tp.RSI6 >= swingExhaustionRSI && tp.RangePosPct >= swingExhaustionRangePos && tp.ChangePct >= 2.0 {
-		return fmt.Errorf("触发超买防追高风控：%s RSI6=%.1f 且贴近日内极高点(%.0f%%)，禁止在情绪高潮顶峰追买",
-			code, tp.RSI6, tp.RangePosPct)
+	if tp.RSI6 >= refExhaustionRSI && tp.RangePosPct >= refExhaustionRangePos && tp.ChangePct >= 2.0 {
+		if level == "low" {
+			level = "elevated"
+		}
+		notes = append(notes, fmt.Sprintf("短线 RSI6=%.1f 偏热且贴近日内高点(%.0f%%)", tp.RSI6, tp.RangePosPct))
 	}
-	// 3. Daily downtrend warning: block counter-trend longs on stocks deep below daily MA20
-	// unless it's an inverse hedge ETF (PSQ / SQQQ / 07552.HK / 07500.HK).
 	if tp.DailyTrend == "downtrend" && tp.DistFromMA20DayPct <= -5.0 && !isInverseHedgeCode(code) {
-		return fmt.Errorf("触发趋势过滤风控：%s 日线处于弱势下跌趋势（低于20日均线 %.1f%%），不做逆势抢反弹",
-			code, tp.DistFromMA20DayPct)
+		if level == "low" {
+			level = "elevated"
+		}
+		notes = append(notes, fmt.Sprintf("日线偏弱(低于20日均线 %.1f%%)，逆势介入需更强量价反转依据", tp.DistFromMA20DayPct))
 	}
-	return nil
+	return level, strings.Join(notes, "；")
 }
 
 func isInverseHedgeCode(displayCode string) bool {
@@ -154,18 +159,18 @@ func ComputeDailyTrend(bars []market.KLineBar) (trend string, distMA20Pct float6
 	}
 }
 
-// PositionRiskMetrics summarizes dynamic ATR stop, peak tracking, trailing floor,
+// PositionRiskMetrics summarizes reference ATR stop, peak tracking, trailing floor,
 // and fee-adjusted price PnL for an open position.
 type PositionRiskMetrics struct {
-	HoldMinutes        int     `json:"hold_minutes"`
-	PricePnLPct        float64 `json:"price_pnl_pct"`
-	PeakUnrealizedPct  float64 `json:"peak_unrealized_pct"`
-	DynamicStopPct     float64 `json:"dynamic_stop_pct"`
-	TrailingActive     bool    `json:"trailing_active,omitempty"`
-	TrailingFloorPct   float64 `json:"trailing_floor_pct,omitempty"`
-	BreachedHardStop   bool    `json:"breached_hard_stop,omitempty"`
-	BreachedTrailing   bool    `json:"breached_trailing,omitempty"`
-	TwoBarBelowVWAP    bool    `json:"two_bar_below_vwap,omitempty"`
+	HoldMinutes       int     `json:"hold_minutes"`
+	PricePnLPct       float64 `json:"price_pnl_pct"`
+	PeakUnrealizedPct float64 `json:"peak_unrealized_pct"`
+	DynamicStopPct    float64 `json:"dynamic_stop_pct"`
+	TrailingActive    bool    `json:"trailing_active,omitempty"`
+	TrailingFloorPct  float64 `json:"trailing_floor_pct,omitempty"`
+	BreachedHardStop  bool    `json:"breached_hard_stop,omitempty"`
+	BreachedTrailing  bool    `json:"breached_trailing,omitempty"`
+	TwoBarBelowVWAP   bool    `json:"two_bar_below_vwap,omitempty"`
 }
 
 func computePositionRisk(
@@ -192,8 +197,6 @@ func computePositionRisk(
 	dynStop := ComputeDynamicStopPct(hourlyMovePct)
 	trailFloor, trailActive := ComputeTrailingFloorPct(peakPct, hourlyMovePct)
 
-	// Hard stop requires true price drawdown below dynStop (not just entry fee drag!),
-	// OR severe catastrophic drawdown <= 1.35 * dynStop even on a single spike.
 	breachedStop := (pricePnL <= dynStop && (twoBarBelowVWAP || pricePnL <= dynStop*1.35))
 	breachedTrail := trailActive && pos.UnrealizedPct <= trailFloor
 

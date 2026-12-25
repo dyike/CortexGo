@@ -3,6 +3,7 @@ package livetrade
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1028,58 +1029,43 @@ func TestAntiOvertradingGuardrails(t *testing.T) {
 	e := &Engine{}
 	now := time.Date(2026, 12, 23, 14, 45, 0, 0, hongKong)
 
-	// 1. Same-symbol BUY within 30m -> blocked (anti-split)
+	// 1. Same-symbol duplicate BUY within 10m -> blocked (prevents double-submit on same bar)
 	snap := EngineSnapshot{
 		Trades: []storage.LiveTrade{
 			{Side: "BUY", Symbol: "hk07552", ExecutedAt: now.Add(-5 * time.Minute)},
 		},
 	}
-	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk07552", snap); err == nil || !strings.Contains(err.Error(), "冷却风控") {
-		t.Fatalf("expected same-symbol BUY cooldown rejection, got %v", err)
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk07552", snap); err == nil || !strings.Contains(err.Error(), "防重复下单") {
+		t.Fatalf("expected same-symbol duplicate BUY rejection within 10m, got %v", err)
 	}
 
-	// 2. Non-stop-loss SELL within 60m of BUY (even at -1.8%, above -2.5% hard stop) -> blocked (anti-churn)
-	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: -1.8}}
-	if err := e.checkAntiOvertrading(now, "hk", "SELL", "hk07552", snap); err == nil || !strings.Contains(err.Error(), "持仓冷却风控") {
-		t.Fatalf("expected non-stop-loss SELL cooldown rejection at -1.8%%, got %v", err)
-	}
-
-	// 3. Hard stop-loss SELL (<= -2.5%) MUST bypass cooldown!
-	snap.Positions = []LivePositionView{{Symbol: "hk07552", UnrealizedPct: -2.8}}
+	// 2. Legitimate rotation / SELL / re-entry after 15m is ALLOWED (strategy decides autonomously!)
 	if err := e.checkAntiOvertrading(now, "hk", "SELL", "hk07552", snap); err != nil {
-		t.Fatalf("expected hard stop-loss SELL to bypass cooldown, got %v", err)
+		t.Fatalf("expected SELL to be allowed for autonomous risk management, got %v", err)
 	}
-
-	// 4. Global 30m flip cooldown after SELL -> blocks buying another stock 15m later
-	snapFlip := EngineSnapshot{
+	snapAfterSell := EngineSnapshot{
 		Trades: []storage.LiveTrade{
-			{Side: "SELL", Symbol: "hk07552", RealizedPnL: "12.00", ExecutedAt: now.Add(-15 * time.Minute)},
+			{Side: "SELL", Symbol: "hk07552", RealizedPnL: "-12.00", ExecutedAt: now.Add(-15 * time.Minute)},
 		},
 	}
-	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk03690", snapFlip); err == nil || !strings.Contains(err.Error(), "反手冷静期") {
-		t.Fatalf("expected flip cooldown rejection, got %v", err)
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk03690", snapAfterSell); err != nil {
+		t.Fatalf("expected rotating into a stronger leader after SELL to be allowed, got %v", err)
+	}
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk07552", snapAfterSell); err != nil {
+		t.Fatalf("expected AI-judged re-entry after 15m not to be hard-banned, got %v", err)
 	}
 
-	// 5. Same-day stopped-out re-entry ban -> blocks re-buying MP even 90m after losing SELL!
-	usNow := time.Date(2026, 12, 23, 11, 30, 0, 0, newYork)
-	snapWhipsaw := EngineSnapshot{
-		Trades: []storage.LiveTrade{
-			{Side: "SELL", Symbol: "usMP", RealizedPnL: "-2.11", ExecutedAt: usNow.Add(-90 * time.Minute)},
-		},
+	// 3. Runaway-loop safety cap (8 BUYs/day) -> blocks 9th BUY
+	snapRunaway := EngineSnapshot{Trades: make([]storage.LiveTrade, 8)}
+	for i := range snapRunaway.Trades {
+		snapRunaway.Trades[i] = storage.LiveTrade{
+			Side:       "BUY",
+			Symbol:     fmt.Sprintf("hk0%04d", 1000+i),
+			ExecutedAt: now.Add(-time.Duration(200-i*15) * time.Minute),
+		}
 	}
-	if err := e.checkAntiOvertrading(usNow, "us", "BUY", "usMP", snapWhipsaw); err == nil || !strings.Contains(err.Error(), "止损禁买回风控") {
-		t.Fatalf("expected same-day stopped-out re-entry ban for usMP, got %v", err)
-	}
-
-	// 6. Daily 2-buy hard cap -> blocks 3rd BUY of the day
-	snapMax := EngineSnapshot{
-		Trades: []storage.LiveTrade{
-			{Side: "BUY", Symbol: "hk03033", ExecutedAt: now.Add(-200 * time.Minute)},
-			{Side: "BUY", Symbol: "hk09988", ExecutedAt: now.Add(-120 * time.Minute)},
-		},
-	}
-	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk01211", snapMax); err == nil || !strings.Contains(err.Error(), "防高频风控") {
-		t.Fatalf("expected daily buy cap rejection, got %v", err)
+	if err := e.checkAntiOvertrading(now, "hk", "BUY", "hk01211", snapRunaway); err == nil || !strings.Contains(err.Error(), "安全熔断") {
+		t.Fatalf("expected runaway daily buy safety cap rejection, got %v", err)
 	}
 }
 
@@ -1221,9 +1207,9 @@ func TestUSLongbridgeShareSizingAndCostWall(t *testing.T) {
 	eng.broker = broker
 	eng.now = func() time.Time { return now }
 
-	// 1. Small $87 order (2 shares of MP -> 2.38% round-trip cost > 1.50% hard wall) MUST be rejected!
-	if _, err := eng.ExecuteManualOrder("BUY", "usMP", 87.0, "tiny costly order"); err == nil || !strings.Contains(err.Error(), "交易成本风控") {
-		t.Fatalf("expected hard 1.50%% round-trip cost wall rejection for $87 MP order, got: %v", err)
+	// 1. Hopeless micro-order ($44 = 1 share of MP -> ~4.6% round-trip cost > 2.50% safety floor) MUST be rejected!
+	if _, err := eng.ExecuteManualOrder("BUY", "usMP", 45.0, "micro order"); err == nil || !strings.Contains(err.Error(), "交易成本风控") {
+		t.Fatalf("expected 2.50%% round-trip cost safety rejection for $45 MP order, got: %v", err)
 	}
 
 	// 2. Concentrated $220 order (55% cap on $500 small pool -> 5 shares @ $43.47 = $217.35, ~1.01% round-trip cost) MUST fill all 5 shares!
@@ -1272,20 +1258,18 @@ func TestSwingStrategyRiskPolicy(t *testing.T) {
 		t.Fatalf("expected trailing floor 5.7%% at +7.5%% peak, got active=%v floor=%.2f", active, fl)
 	}
 
-	// 4. Anti-chasing blocks chasing MP at +7.74% near top of range (last night's mistake!)
+	// 4. Entry risk assessment reports transparent risk levels ("high"/"elevated"/"low") without hard-vetoing
 	mpChased := snapshotTickerPayload{Symbol: "MP", Last: 44.20, VWAP: 43.00, ChangePct: 7.74, RangePosPct: 91.0, RSI6: 74}
-	if err := CheckEntryQuality("usMP", mpChased); err == nil || !strings.Contains(err.Error(), "防追高风控") {
-		t.Fatalf("expected anti-chase rejection for MP +7.74%%, got %v", err)
+	if lvl, note := AssessEntryRisk("usMP", mpChased); lvl != "high" || note == "" {
+		t.Fatalf("expected high chase risk advisory for MP +7.74%%, got level=%q note=%q", lvl, note)
 	}
-	// Clean +2.2% pullback entry in daily uptrend passes
 	cleanEntry := snapshotTickerPayload{Symbol: "NVDA", Last: 138.0, VWAP: 137.4, ChangePct: 2.2, RangePosPct: 62.0, RSI6: 58, DailyTrend: "uptrend", DistFromMA20DayPct: 3.1}
-	if err := CheckEntryQuality("usNVDA", cleanEntry); err != nil {
-		t.Fatalf("expected clean uptrend pullback entry to pass, got %v", err)
+	if lvl, _ := AssessEntryRisk("usNVDA", cleanEntry); lvl != "low" {
+		t.Fatalf("expected low risk advisory for clean uptrend pullback, got %q", lvl)
 	}
-	// Deep daily downtrend (-7% below MA20) rejected for non-hedge stocks
 	downtrend := snapshotTickerPayload{Symbol: "TSLA", Last: 310.0, ChangePct: 1.1, RangePosPct: 55, DailyTrend: "downtrend", DistFromMA20DayPct: -7.2}
-	if err := CheckEntryQuality("usTSLA", downtrend); err == nil || !strings.Contains(err.Error(), "趋势过滤风控") {
-		t.Fatalf("expected deep downtrend rejection, got %v", err)
+	if lvl, note := AssessEntryRisk("usTSLA", downtrend); lvl != "elevated" || note == "" {
+		t.Fatalf("expected elevated risk advisory for deep downtrend, got level=%q note=%q", lvl, note)
 	}
 
 	// 5. Fee-inflated unrealized loss (-2.4% with only -1.2% actual price drop) does NOT breach hard stop!

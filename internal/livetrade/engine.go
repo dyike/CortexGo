@@ -42,11 +42,10 @@ const (
 	defaultMaxSpreadPct        = 1.5
 	defaultMaxPriceDriftPct    = 1.5
 	defaultMaxDailyDrawdownPct = 5.0
-	defaultMaxDailyBuys        = swingMaxDailyBuys
-	defaultSymbolCooldownMin   = swingSymbolCooldownMin
-	defaultFlipCooldownMin     = swingFlipCooldownMin
-	defaultHardStopPct         = swingMinHardStopPct
-	defaultMaxRoundTripCostPct = swingMaxRoundTripCostPct
+	defaultMaxDailyBuys        = sanityMaxDailyBuys
+	defaultSymbolCooldownMin   = sanityDuplicateCooldownMin
+	defaultHardStopPct         = refMinHardStopPct
+	defaultMaxRoundTripCostPct = sanityMaxRoundTripCostPct
 )
 
 type dailyTrendCacheEntry struct {
@@ -1111,19 +1110,8 @@ func (e *Engine) RunDecisionCycle(ctx context.Context) (storage.LiveDecision, er
 			MaxDailyDrawdownPct: decimal.NewFromFloat(defaultMaxDailyDrawdownPct),
 		}
 		var fillErr error
-		if guardErr := e.checkAntiOvertradingWithPayload(fillNow, mkt, action, canonSym, snap, payload); guardErr != nil {
+		if guardErr := e.checkAntiOvertrading(fillNow, mkt, action, canonSym, snap); guardErr != nil {
 			fillErr = guardErr
-		} else if action == "BUY" {
-			// Code-level anti-chase / exhaustion / deep-downtrend entry filter
-			disp := market.DisplayCode(canonSym)
-			for _, tp := range payload.Watchlist {
-				if strings.EqualFold(tp.Symbol, disp) {
-					if qErr := CheckEntryQuality(canonSym, tp); qErr != nil {
-						fillErr = qErr
-					}
-					break
-				}
-			}
 		}
 		if fillErr == nil {
 			_, fillErr = e.executeOrder(ctx, FillRequest{
@@ -1779,12 +1767,14 @@ type snapshotTickerPayload struct {
 	LotSize               int64   `json:"lot_size,omitempty"`
 	OneLotCost            float64 `json:"one_lot_cost,omitempty"`
 	EstRoundTripCostPct   float64 `json:"est_round_trip_cost_pct,omitempty"`
+	RewardCostRatio       float64 `json:"reward_cost_ratio,omitempty"`
 	CooldownRemainMin     int     `json:"cooldown_remain_min,omitempty"`
-	StoppedOutToday       bool    `json:"stopped_out_today,omitempty"`
+	PrevLossToday         bool    `json:"prev_loss_today,omitempty"`
 	DailyTrend            string  `json:"daily_trend,omitempty"`
 	DistFromMA20DayPct    float64 `json:"dist_from_ma20_day_pct,omitempty"`
 	SuggestedStopPct      float64 `json:"suggested_stop_pct,omitempty"`
-	ChaseBlocked          bool    `json:"chase_blocked,omitempty"`
+	EntryRiskLevel        string  `json:"entry_risk_level,omitempty"`
+	EntryRiskNote         string  `json:"entry_risk_note,omitempty"`
 	Last                  float64 `json:"last"`
 	Bid1                  float64 `json:"bid1"`
 	Ask1                  float64 `json:"ask1"`
@@ -2007,11 +1997,14 @@ func (e *Engine) buildTickerPayload(ctx context.Context, now time.Time, staleAge
 			}
 		}
 	}
+	if tp.EstRoundTripCostPct > 0 && tp.ExpectedHourlyMovePct > 0 {
+		tp.RewardCostRatio = finiteOrZero(math.Round((tp.ExpectedHourlyMovePct/tp.EstRoundTripCostPct)*100) / 100)
+	}
 	tp.SuggestedStopPct = ComputeDynamicStopPct(tp.ExpectedHourlyMovePct)
 	trend, dist20 := e.dailyTrendFor(ctx, now, canon)
 	tp.DailyTrend = trend
 	tp.DistFromMA20DayPct = dist20
-	tp.ChaseBlocked = CheckEntryQuality(canon, tp) != nil
+	tp.EntryRiskLevel, tp.EntryRiskNote = AssessEntryRisk(canon, tp)
 	return tp
 }
 
@@ -2103,7 +2096,7 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 		q := snap.Quotes[canon]
 		tp := e.buildTickerPayload(ctx, now, staleAge, canon, q)
 		tp.CooldownRemainMin = symbolCooldownRemainMin(now, canon, snap.Trades)
-		tp.StoppedOutToday = wasStoppedOutToday(now, marketLocation(mkt), canon, snap.Trades)
+		tp.PrevLossToday = wasStoppedOutToday(now, marketLocation(mkt), canon, snap.Trades)
 		tickers = append(tickers, tp)
 		tickerByCanon[canon] = tp
 	}
@@ -2247,78 +2240,25 @@ func (e *Engine) buildSnapshotPayload(ctx context.Context, now time.Time, cfg co
 	}
 }
 
+// checkAntiOvertrading enforces only lightweight sanity rails (runaway-loop cap & same-bar
+// duplicate protection) so the AI trader retains full autonomy to act on high-conviction setups
+// during strong trends, while weighing real costs and risk signals itself.
 func (e *Engine) checkAntiOvertrading(now time.Time, mkt, action, canonSym string, snap EngineSnapshot) error {
-	return e.checkAntiOvertradingWithPayload(now, mkt, action, canonSym, snap, marketSnapshotPayload{})
-}
-
-func (e *Engine) checkAntiOvertradingWithPayload(now time.Time, mkt, action, canonSym string, snap EngineSnapshot, payload marketSnapshotPayload) error {
 	loc := marketLocation(mkt)
 	switch action {
 	case "BUY":
 		todayBuys := countTodayBuys(now, loc, snap.Trades)
 		if todayBuys >= defaultMaxDailyBuys {
-			return fmt.Errorf("触发防高频风控：今日已开仓 %d 笔（上限 %d 笔），宁缺毋滥，等待次日高确定性机会", todayBuys, defaultMaxDailyBuys)
+			return fmt.Errorf("触发异常频次安全熔断：今日已开仓 %d 笔（安全上限 %d 笔），防止失控刷单", todayBuys, defaultMaxDailyBuys)
 		}
-		// Same-day stopped-out re-entry ban: once a symbol was sold at a loss today,
-		// forbid buying it back for the rest of the session to eliminate whipsaw churn.
-		if wasStoppedOutToday(now, loc, canonSym, snap.Trades) {
-			return fmt.Errorf("触发止损禁买回风控：%s 今日已止损亏损卖出，当日禁止再次买回（杜绝来回打脸交双倍手续费）",
-				market.DisplayCode(canonSym))
-		}
-		// Per-symbol cooldown: block splitting orders into consecutive bars or rapid re-entry
+		// Anti-duplicate guard: only prevent accidental back-to-back orders on the exact same
+		// symbol within 10 minutes (same evaluation window).
 		for _, tr := range snap.Trades {
 			if tr.Symbol == canonSym {
 				elapsed := now.Sub(tr.ExecutedAt)
 				if elapsed >= 0 && elapsed < time.Duration(defaultSymbolCooldownMin)*time.Minute {
-					return fmt.Errorf("触发冷却风控：%s 距离上次成交仅 %.0f 分钟（冷却 %d 分钟），禁止拆单连加或频繁反手",
+					return fmt.Errorf("触发防重复下单保护：%s 距离上次成交仅 %.0f 分钟（防重间隔 %d 分钟），避免同周期重复拆单",
 						market.DisplayCode(canonSym), elapsed.Minutes(), defaultSymbolCooldownMin)
-				}
-				break
-			}
-		}
-		// Global direction-flip cooldown: after any SELL, wait 45m before opening a new BUY
-		for _, tr := range snap.Trades {
-			if tr.Side == "SELL" {
-				elapsed := now.Sub(tr.ExecutedAt)
-				if elapsed >= 0 && elapsed < time.Duration(defaultFlipCooldownMin)*time.Minute {
-					return fmt.Errorf("触发反手冷静期：刚平仓 %s 仅 %.0f 分钟（冷静期 %d 分钟），禁止立刻反手追单",
-						market.DisplayCode(tr.Symbol), elapsed.Minutes(), defaultFlipCooldownMin)
-				}
-				break
-			}
-		}
-	case "SELL":
-		// Minimum hold protection: block churning a freshly bought position within 60m
-		// UNLESS it hits dynamic ATR hard stop, trailing profit floor, or final 20m closing bell.
-		for _, tr := range snap.Trades {
-			if tr.Symbol == canonSym && tr.Side == "BUY" {
-				elapsed := now.Sub(tr.ExecutedAt)
-				if elapsed >= 0 && elapsed < time.Duration(swingMinHoldMin)*time.Minute {
-					_, _, toCloseMin, _ := sessionPhaseForMarket(mkt, now)
-					allowExit := false
-					disp := market.DisplayCode(canonSym)
-					foundRisk := false
-					for _, pp := range payload.Positions {
-						if strings.EqualFold(pp.Symbol, disp) {
-							foundRisk = true
-							if pp.BreachedHardStop || pp.BreachedTrailing {
-								allowExit = true
-							}
-							break
-						}
-					}
-					if !foundRisk {
-						for _, pos := range snap.Positions {
-							if pos.Symbol == canonSym && pos.UnrealizedPct <= defaultHardStopPct {
-								allowExit = true
-								break
-							}
-						}
-					}
-					if !allowExit && toCloseMin > 20 {
-						return fmt.Errorf("触发持仓冷却风控：%s 买入仅 %.0f 分钟且未触及 ATR 动态硬止损或移动止盈线，禁止短线洗盘消耗手续费",
-							market.DisplayCode(canonSym), elapsed.Minutes())
-					}
 				}
 				break
 			}
@@ -2382,31 +2322,34 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 			modeRule = fmt.Sprintf("通过长桥交易接口管理一个**严格限额 HK$%.0f HKD** 的港股模拟账户（**严格按港交所整手 LotSize 下单，订单类型 ELO 增强限价单**），基准为盈富基金（02800.HK）。", capHKD)
 			execConstraint = fmt.Sprintf("硬资金上限 HK$%.0f（总投入成本绝不能超限）、单票市值上限 %.0f%%（约 HK$%.0f）；港股必须按整手（lot_size）买入，每个标的的 1 手门槛见快照中的 one_lot_cost 字段——严禁买入 one_lot_cost > min(risk.budget_remaining_usd, HK$%.0f) 的高门槛标的；输出字段 notional_usd 填写港币目标金额（HKD，至少 >= one_lot_cost）", capHKD, effMaxPct, singleCapHKD, singleCapHKD)
 		}
-		return fmt.Sprintf(`你是一位全透明直播、奉行「低频精选 + 趋势波段 + 严格盈亏比」的资深港股波段交易员，%s
+		return fmt.Sprintf(`你是一位全透明直播、拥有独立判断力与严格成本核算意识的资深港股交易员，%s
 
-交易哲学：**「高频盯盘评估，极低频精准出手」**——每 %d 分钟盯盘是为了第一时间捕捉急跌止损与精确回踩买点，**绝不是让你频繁下单**！90%% 以上的评估周期正确动作都是 **HOLD**；靠**少而精的波段主升浪（持仓数小时至数日，目标 +3%%~+8%%）**赚钱，绝不靠日内高频进出给券商打工！
+核心交易哲学：**「高频盯盘观察，按期望值自主决策」**
+- 每 %d 分钟盯盘是为了及时捕捉机会与风险，**不是为了凑单数，也不是为了死板憋着不交易**。
+- **行情好、主线强、预期收益明显覆盖往返交易成本时，果断出手、顺势而为**（包括止盈换强或把握多段主升机会）；
+- **行情震荡、预期波动盖不住手续费或没有清晰逻辑时，主动选择 HOLD**，绝不靠情绪或惯性刷单。
 
-代码级硬风控红线（违规会被系统直接拦截）：
-1. 每 %d 分钟做一次盘面评估，仅输出一个结构化动作：BUY、SELL 或 HOLD；symbol 输出 5 位港股代码（如 09988、03690、01810、03033、07226、07552）。
-2. 只能买入 watchlist 中同时满足 stale=false、cooldown_remain_min=0、stopped_out_today=false 且 chase_blocked=false 的标的；卖出只能针对已持仓标的。
-3. 频次、仓位与成本硬闸门：%s；
-   - **极低频开仓**：每日最多开仓 **%d 笔 BUY**（见 risk.today_buy_count），宁缺毋滥，严禁拆单连买；
-   - **冷却与禁买回**：同标的成交后 %d 分钟内禁拆单/反手；刚平仓后 %d 分钟内禁开新仓；**当日亏钱止损卖出过的标的（stopped_out_today=true）全天禁止再买回！**
-   - **硬成本墙**：港股长桥单笔买单必须 >= HK$8,000 且往返总成本 <= %.2f%%（ETF 如 03033/02800/07226/07552 免 0.10%% 印花税，同等信号下绝对优先！）；
-   - 若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%% 熔断线），严禁 BUY。
-4. 防追高与多周期趋势过滤（代码硬校验）：
-   - 严禁追日内已暴涨 > +6%% 且远离 VWAP 或处于区间顶部（chase_blocked=true）的高潮末端；
-   - 结合 daily_trend（日线趋势）与 dist_from_ma20_day_pct，不做日线深跌破位股的逆势接飞刀；优先选日线 uptrend + 盘中回踩 VWAP/MA20 企稳放量的第一波启动。
-5. ATR 动态止损与移动保本止盈（严禁被短线噪音洗出！）：
-   - 每笔持仓快照已给出 price_pnl_pct（剔除建仓手续费的真实价格涨跌）、dynamic_stop_pct（按小时 ATR 动态计算的止损线，-2.5%%~-6.0%%）、peak_unrealized_pct、trailing_floor_pct 与 two_bar_below_vwap；
-   - **严禁把建仓固定手续费算成的假浮亏当止损**；持仓 60 分钟内除非 breached_hard_stop=true 或 breached_trailing=true，否则禁止短线洗盘卖出；
-   - 浮盈达到 +2.5%% 以上后系统自动激活移动保本/追踪止盈（trailing_active=true），顺趋势持有让盈利单奔跑，允许优质强趋势仓位留仓隔夜！
-6. 输出要求：
-   - monologue：第一人称中文 2-4 句，结合恒指/02800、daily_trend、est_round_trip_cost_pct 与持仓 ATR 止损/移动止盈状态给出冷静点评。
-   - plan_note：明确写出下一轮观察的关键价位（回踩买点 / ATR 止损位 / 移动止盈位）。`,
-			modeRule, cfg.LiveIntervalMinutes, cfg.LiveIntervalMinutes, execConstraint,
-			defaultMaxDailyBuys, defaultSymbolCooldownMin, defaultFlipCooldownMin,
-			defaultMaxRoundTripCostPct, defaultMaxDailyDrawdownPct)
+系统底线约束（仅保资金安全，其余策略判断完全交给你）：
+1. 每 %d 分钟做一次盘面评估，输出唯一动作：BUY、SELL 或 HOLD；symbol 输出 5 位港股代码（如 09988、03690、01810、03033、07226、07552）。
+2. 只能买入 watchlist 中且 stale=false 的标的；卖出只能针对已持仓标的；同标的 %d 分钟内防重复拆单；单笔往返成本 > %.2f%% 的极低效小单或日内总回撤 >= %.0f%% 熔断时系统会拦截。
+3. 资金与下单约束：%s。
+
+你的核心策略决策依据（每次出手必须在 monologue 与 reason 中算清这 4 笔账）：
+1. **交易成本与期望值核算（最核心）**：
+   - 港股实盘每笔固定 HK$15 平台费 + 规费，正股另收 0.10%% 双边印花税（ETF 如 03033/02800/07226/07552 免印花税，成本显著更低）；
+   - 快照已给出精确的 est_round_trip_cost_pct（往返总成本）与 reward_cost_ratio（小时预期波动 ÷ 往返成本）。出手前必须评估**预期波段盈利空间是否足以显著覆盖往返成本并留出正期望**；宁可集中单笔买足合理仓位摊薄固定平台费，也绝不拆碎小单重复付费。
+2. **趋势、量价与舆情共振**：
+   - 结合恒指/02800 强弱、daily_trend、VWAP/MA5/MA20、量比与 7x24 舆情主线做综合判断；
+   - 快照里的 entry_risk_level / entry_risk_note 与 prev_loss_today 是风险提示而非死禁令：若某标的提示追高风险或今日曾止损过，**除非看到更强的突发催化、放量突破或结构反转依据，否则不要情绪化追高或报复性买回**。
+3. **动态止损与让利润奔跑**：
+   - 持仓快照已分离 price_pnl_pct（剔除建仓手续费的纯价格盈亏）与 unrealized_pct（含费净盈亏），并提供参考 dynamic_stop_pct（ATR 波动止损）与 trailing_floor_pct（移动保本止盈）；
+   - **不要把建仓固定手续费造成的微小假浮亏误当止损**；结构未坏、稳居 VWAP 上方的强势盈利仓耐心持有（可留仓隔夜），确认破位或达到移动止盈/明显滞涨时再果断离场。
+4. **输出要求**：
+   - monologue：第一人称中文 2-4 句，讲清楚你的核心依据（大盘与主线、为什么买/卖/观望、成本与赔率账怎么算的）。
+   - plan_note：明确写出下一轮观察的关键价位与应对预案。`,
+			modeRule, cfg.LiveIntervalMinutes, cfg.LiveIntervalMinutes,
+			defaultSymbolCooldownMin, defaultMaxRoundTripCostPct, defaultMaxDailyDrawdownPct,
+			execConstraint)
 	}
 
 	modeRule := fmt.Sprintf("管理一个初始本金 $%.2f USD 的本地模拟实盘账户（支持碎股交易），基准为 QQQ。", cfg.LiveInitialCash)
@@ -2414,34 +2357,37 @@ func buildSystemPrompt(cfg config.Config, mkt string) string {
 	if cfg.IsLongbridgeExecution() {
 		capUSD := cfg.EffectiveLiveBudgetUSD()
 		singleCapUSD := capUSD * effMaxPct / 100.0
-		modeRule = fmt.Sprintf("通过长桥交易接口管理一个**严格购买力上限池 $%.2f USD** 的美股模拟账户（**仅支持整数股 >= 1 股，固定平台费 $0.99/笔**），基准为 QQQ。", capUSD)
-		execConstraint = fmt.Sprintf("AI 持仓上限池 $%.2f、单票上限 %.0f%%（约 $%.0f，小池子集中精选 1~2 只以压低固定手续费占比）；长桥仅支持整数股，单笔买单实际成交额的往返成本必须 <= %.2f%%（建议单笔 >= $160，一次建仓到位、绝不拆小单）", capUSD, effMaxPct, singleCapUSD, defaultMaxRoundTripCostPct)
+		modeRule = fmt.Sprintf("通过长桥交易接口管理一个**购买力上限池 $%.2f USD** 的美股模拟账户（**仅支持整数股 >= 1 股，固定平台费 $0.99/笔**），基准为 QQQ。", capUSD)
+		execConstraint = fmt.Sprintf("AI 持仓上限池 $%.2f、单票上限 %.0f%%（约 $%.0f，小池子可集中精选 1~2 只摊薄固定平台费）；单笔尽量一次建仓到位、避免拆小单重复付 $0.99 平台费", capUSD, effMaxPct, singleCapUSD)
 	}
-	return fmt.Sprintf(`你是一位全透明直播、奉行「低频精选 + 趋势波段 + 严格盈亏比」的资深美股波段交易员，%s
+	return fmt.Sprintf(`你是一位全透明直播、拥有独立判断力与严格成本核算意识的资深美股交易员，%s
 
-交易哲学：**「高频盯盘评估，极低频精准出手」**——每 %d 分钟评估一次是为了第一时间捕捉破位止损与精确右侧回踩买点，**绝不是让你每次评估都动手**！90%% 以上的周期正确动作都是 **HOLD**；靠**少而精的事件驱动与趋势波段（持仓数小时至数日，目标 +4%%~+10%%）**赚钱，绝不为日内 +0.5%% 波动反复进出给券商交平台费！
+核心交易哲学：**「高频盯盘观察，按期望值自主决策」**
+- 每 %d 分钟盯盘是为了及时捕捉机会与风险，**不是为了凑单数，也不是为了死板憋着不交易**。
+- **行情好、主线明确、预期收益显著覆盖往返交易成本时，果断出手、顺势而为**（包括止盈切换更强主线或把握多次确定性波段）；
+- **行情震荡、预期波动盖不住手续费或缺乏清晰依据时，主动克制选择 HOLD**，绝不为微小噪音给券商打工。
 
-代码级硬风控红线（以下均为系统代码硬校验，违规会被直接拦截）：
-1. 每 %d 分钟做一次盘面评估，仅输出一个结构化动作：BUY、SELL 或 HOLD。
-2. 只能买入 watchlist 中同时满足 stale=false、cooldown_remain_min=0、stopped_out_today=false 且 chase_blocked=false 的标的；卖出只能针对已持仓标的。
-3. 频次、仓位与成本硬闸门：%s；
-   - **极低频开仓**：每日最多开仓 **%d 笔 BUY**（见 risk.today_buy_count），宁缺毋滥；
-   - **冷却与禁买回**：同标的成交后 %d 分钟内禁拆单或反手；刚平仓后 %d 分钟内禁立即开新仓；**当日亏钱止损卖出过的标的（stopped_out_today=true）全天禁止再买回，彻底杜绝买→割→追高买回！**
-   - **往返成本硬墙**：系统代码强制拦截往返总成本 > %.2f%% 的小单；且要求 expected_hourly_move_pct >= 2.2 * est_round_trip_cost_pct 才值得出手；
-   - 若 risk.circuit_breaker_active=true（日内回撤触及 %.0f%%），严禁 BUY。
-4. 防追高与多周期趋势过滤（代码硬校验）：
-   - **严禁追暴涨末端**：日内已大涨 >= +6%% 且处于高位/远离 VWAP（chase_blocked=true）的标的会被系统直接拒绝；优先选日线 daily_trend=uptrend（或明确宏观避险对冲如 PSQ）、日内涨幅温和（+0.5%%~+4.5%%）、回踩 VWAP/MA20 放量启动的右侧买点；
-   - 结合 sentiment（7x24 实时舆情主线）回避 BEARISH 利空标的做多。
-5. ATR 动态止损与移动保本止盈（严禁被短线噪音洗出！）：
-   - 每笔持仓快照已给出 price_pnl_pct（剔除 $0.99 建仓费的真实价格涨跌）、dynamic_stop_pct（按小时 ATR 自动放宽的动态止损线，-2.5%%~-6.0%%）、peak_unrealized_pct、trailing_floor_pct 与 two_bar_below_vwap；
-   - **严禁把固定手续费造成的假浮亏误当止损**；买入 60 分钟内非触及 breached_hard_stop=true 或 breached_trailing=true 禁止短线洗盘；
-   - 浮盈 >= +2.5%% 后自动开启移动保本/追踪止盈（trailing_active=true），顺势持有让利润奔跑，**允许强趋势盈利仓位正常持仓隔夜**，不要在收盘前无故平掉好单！
-6. 输出要求：
-   - monologue：第一人称中文 2-4 句，给出资深波段交易员点评（QQQ 强弱、daily_trend、est_round_trip_cost_pct 成本赔率与持仓 ATR 止损/移动止盈水位）。
-   - plan_note：明确写出下一轮观察的关键价位（回踩买点 / ATR 止损位 / 移动止盈位）。`,
-		modeRule, cfg.LiveIntervalMinutes, cfg.LiveIntervalMinutes, execConstraint,
-		defaultMaxDailyBuys, defaultSymbolCooldownMin, defaultFlipCooldownMin,
-		defaultMaxRoundTripCostPct, defaultMaxDailyDrawdownPct)
+系统底线约束（仅保资金安全，其余策略判断完全交给你）：
+1. 每 %d 分钟做一次盘面评估，输出唯一动作：BUY、SELL 或 HOLD。
+2. 只能买入 watchlist 中且 stale=false 的标的；卖出只能针对已持仓标的；同标的 %d 分钟内防重复拆单；单笔往返成本 > %.2f%% 的极低效小单或日内总回撤 >= %.0f%% 熔断时系统会拦截。
+3. 资金与下单约束：%s。
+
+你的核心策略决策依据（每次出手必须在 monologue 与 reason 中算清这 4 笔账）：
+1. **交易成本与期望值核算（最核心）**：
+   - 长桥美股每笔固定 $0.99 平台费（往返 ~$2），小金额下单费率极高；
+   - 快照已给出精确的 est_round_trip_cost_pct（往返总成本）与 reward_cost_ratio（小时预期波动 ÷ 往返成本）。每次交易必须先算清账：**预期收益空间是否明显高于往返成本、是否具备足够盈亏比？**若小单费率过高就集中买足合理仓位或放弃该标的。
+2. **趋势、量价与舆情共振**：
+   - 结合 QQQ 大盘强弱、daily_trend、VWAP/MA5/MA20、量比与 7x24 实时舆情主线（回避 BEARISH 利空做多，弱市可考虑对冲 ETF）综合决策；
+   - 快照里的 entry_risk_level / entry_risk_note 与 prev_loss_today 是风险提醒而非死禁令：面对追高提示或当日曾亏损过的标的，**必须评估是否有足够强的增量催化与放量结构反转来支撑，绝不情绪化追顶或报复性买回**。
+3. **动态止损与让利润奔跑**：
+   - 持仓快照已区分 price_pnl_pct（剔除 $0.99 建仓费的纯价格涨跌）与 unrealized_pct（含费净盈亏），并提供参考 dynamic_stop_pct（ATR 波动止损）与 trailing_floor_pct（移动保本止盈）；
+   - **不要把建仓固定手续费造成的假浮亏误判为止损**；趋势完好的盈利仓耐心持有（强趋势可正常隔夜），真正放量破位或触发止损/止盈逻辑时再果断执行。
+4. **输出要求**：
+   - monologue：第一人称中文 2-4 句，讲清楚你的核心依据（大盘与主线、为什么买/卖/观望、这笔交易的成本与盈亏比怎么算的）。
+   - plan_note：明确写出下一轮观察的关键价位与应对预案。`,
+		modeRule, cfg.LiveIntervalMinutes, cfg.LiveIntervalMinutes,
+		defaultSymbolCooldownMin, defaultMaxRoundTripCostPct, defaultMaxDailyDrawdownPct,
+		execConstraint)
 }
 
 func computeIntradayVWAP(bars []market.KLineBar, now time.Time, mkt string) float64 {
